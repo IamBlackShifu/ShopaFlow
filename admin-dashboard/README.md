@@ -43,6 +43,12 @@ Role assignment is hierarchical:
 
 Firestore Security Rules enforce these constraints even if someone bypasses the UI. Employee creation requires Email/Password Authentication to be enabled in Firebase Console.
 
+## Multi-store operations and tenant cleanup
+
+A company's stores share one dashboard. Inventory rows are scoped by `store_id`; use the Inventory store filter to view or edit a location, and select a store before importing its CSV. Employee assignments update both the company user and membership records, and take effect on the employee's next sign-in.
+
+Platform administrators can archive a selected tenant from Shop access. Archiving pauses the tenant and preserves its Firestore records and Authentication accounts; restoring leaves it paused until an administrator activates it. This is reversible cleanup, not permanent deletion. Because the POS is offline-first, an already signed-in device may continue operating from cached state until it reconnects and refreshes.
+
 ## Build and deploy
 
 From the repository root:

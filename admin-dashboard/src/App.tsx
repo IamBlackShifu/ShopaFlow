@@ -85,6 +85,9 @@ type CompanyRow = {
   billing_currency?: string;
   payment_reference?: string;
   payment_count?: number;
+  archived_at?: FirestoreDate | null;
+  archived_by?: string | null;
+  archive_reason?: string | null;
 };
 
 type StoreRow = { id: string; company_id?: string; name?: string; address?: string; created_at?: string };
@@ -287,7 +290,18 @@ function LoginScreen() {
           className="secondary app-download"
           href="https://infinitylinesofcode.com/wp-content/uploads/2026/12/app-release.apk"
         >
-          Download ShopaFlow for Android
+          <svg className="android-mark" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M7.2 4.2 5.8 2m11 2.2L18.2 2" fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth="1.5" />
+            <path d="M4.5 10a7.5 7.5 0 0 1 15 0h-15Z" />
+            <circle cx="8.5" cy="7" r=".65" fill="#fff" />
+            <circle cx="15.5" cy="7" r=".65" fill="#fff" />
+            <rect x="4.5" y="10.5" width="15" height="7" rx="1.5" />
+            <rect x="1.8" y="10.8" width="2" height="6" rx="1" />
+            <rect x="20.2" y="10.8" width="2" height="6" rx="1" />
+            <rect x="7.1" y="16.7" width="2.4" height="5" rx="1.1" />
+            <rect x="14.5" y="16.7" width="2.4" height="5" rx="1.1" />
+          </svg>
+          <span>Download ShopaFlow for Android</span>
         </a>
       </form>
     </main>
@@ -426,8 +440,6 @@ function AdminApp({ user }: { user: User }) {
 
   const lowStock = useMemo(() => products.filter((item) => Number(item.stock_quantity ?? 0) <= Number(item.min_stock_level ?? 5)), [products]);
   const inventoryValue = useMemo(() => products.reduce((sum, item) => sum + Number(item.stock_quantity ?? 0) * Number(item.price ?? 0), 0), [products]);
-  const filteredProducts = useMemo(() => products.filter((item) => `${item.name ?? ''} ${item.category ?? ''}`.toLowerCase().includes(queryText.toLowerCase())), [products, queryText]);
-
   if (loading) return <div className="center">Loading workspace...</div>;
   if (!membership) return <NoMembershipView user={user} />;
   if (membership.subscriptionStatus !== 'active') return <SubscriptionPendingView companyName={membership.companyName} user={user} />;
@@ -475,7 +487,7 @@ function AdminApp({ user }: { user: User }) {
         {tab === 'sales' && <SalesPage stores={stores} products={products} sales={sales} saleItems={saleItems} />}
         {tab === 'documents' && <DocumentsPage companyId={membership.companyId} companyName={membership.companyName} userId={user.uid} canManageSettings={canManageCompany(membership.role)} stores={stores} products={products} documents={documents} onChanged={() => loadWorkspace()} />}
         {tab === 'stores' && <Stores companyId={membership.companyId} stores={stores} canEdit={canManageCompany(membership.role)} onChanged={() => loadWorkspace()} />}
-        {tab === 'inventory' && <Inventory companyId={membership.companyId} stores={stores} products={filteredProducts} categories={categories} canEdit={canManageInventory(membership.role)} queryText={queryText} onQuery={setQueryText} onChanged={() => loadWorkspace()} />}
+        {tab === 'inventory' && <Inventory companyId={membership.companyId} stores={stores} products={products} categories={categories} canEdit={canManageInventory(membership.role)} queryText={queryText} onQuery={setQueryText} onChanged={() => loadWorkspace()} />}
         {tab === 'team' && <Team companyId={membership.companyId} companyName={membership.companyName} actorRole={membership.role} stores={stores} team={team} canEdit={canManageCompany(membership.role)} onChanged={() => loadWorkspace()} />}
       </main>
     </div>
@@ -563,7 +575,7 @@ function SuperAdminApp({ user }: { user: User }) {
   const [busyId, setBusyId] = useState('');
   const [error, setError] = useState('');
   const [queryText, setQueryText] = useState('');
-  const [filter, setFilter] = useState<'all' | SubscriptionStatus>('all');
+  const [filter, setFilter] = useState<'all' | SubscriptionStatus | 'archived'>('all');
   const [view, setView] = useState<'shops' | 'calendar'>('shops');
   const [paymentCompany, setPaymentCompany] = useState<CompanyRow | null>(null);
   const [paymentAmount, setPaymentAmount] = useState('');
@@ -586,18 +598,21 @@ function SuperAdminApp({ user }: { user: User }) {
   useEffect(() => { loadCompanies(); }, []);
 
   const statusOf = (company: CompanyRow): SubscriptionStatus => company.subscription_status === 'active' && company.operating_status === 'active' ? 'active' : 'pending';
-  const activeCount = companies.filter((company) => statusOf(company) === 'active').length;
-  const billingRows = companies.map((company) => ({ company, ...dueState(company) })).sort((a, b) => (a.due?.getTime() ?? Number.MAX_SAFE_INTEGER) - (b.due?.getTime() ?? Number.MAX_SAFE_INTEGER));
+  const activeCount = companies.filter((company) => !company.archived_at && statusOf(company) === 'active').length;
+  const archivedCount = companies.filter((company) => Boolean(company.archived_at)).length;
+  const billingRows = companies.filter((company) => !company.archived_at).map((company) => ({ company, ...dueState(company) })).sort((a, b) => (a.due?.getTime() ?? Number.MAX_SAFE_INTEGER) - (b.due?.getTime() ?? Number.MAX_SAFE_INTEGER));
   const overdueCount = billingRows.filter((row) => row.tone === 'overdue').length;
   const dueSoonCount = billingRows.filter((row) => row.tone === 'due-soon').length;
   const visible = companies.filter((company) => {
+    const archived = Boolean(company.archived_at);
     const status = statusOf(company);
-    const matchesFilter = filter === 'all' || filter === status;
+    const matchesFilter = filter === 'all' || (filter === 'archived' ? archived : !archived && filter === status);
     const haystack = `${company.name || ''} ${company.id} ${company.plan || ''}`.toLowerCase();
     return matchesFilter && haystack.includes(queryText.trim().toLowerCase());
   });
 
   async function setCompanyAccess(company: CompanyRow, active: boolean) {
+    if (company.archived_at) return;
     setBusyId(company.id);
     setError('');
     try {
@@ -632,6 +647,10 @@ function SuperAdminApp({ user }: { user: User }) {
   async function recordPayment(event: React.FormEvent) {
     event.preventDefault();
     if (!paymentCompany) return;
+    if (paymentCompany.archived_at) {
+      setError('Restore this archived shop before recording a payment.');
+      return;
+    }
     const amount = Number(paymentAmount);
     if (!Number.isFinite(amount) || amount <= 0) {
       setError('Enter a payment amount greater than zero.');
@@ -663,6 +682,58 @@ function SuperAdminApp({ user }: { user: User }) {
     }
   }
 
+  async function archiveCompany(company: CompanyRow) {
+    if (company.archived_at || !window.confirm(
+      `Archive ${company.name || company.id}?\n\nThis pauses the tenant but keeps its records and user accounts. You can restore it later.`,
+    )) return;
+    const now = new Date().toISOString();
+    setBusyId(company.id);
+    setError('');
+    try {
+      const changes = {
+        archived_at: now,
+        archived_by: user.uid,
+        archive_reason: 'Archived by platform administrator',
+        subscription_status: 'pending',
+        operating_status: 'paused',
+        suspension_reason: 'Tenant archived by platform administrator',
+        subscription_updated_at: now,
+        subscription_updated_by: user.uid,
+      };
+      await updateDoc(doc(db, 'companies', company.id), changes);
+      setCompanies((current) => current.map((item) => item.id === company.id ? { ...item, ...changes } : item));
+    } catch (err) {
+      setError(friendlyError(err, 'Unable to archive this shop.'));
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function restoreCompany(company: CompanyRow) {
+    if (!company.archived_at) return;
+    const now = new Date().toISOString();
+    setBusyId(company.id);
+    setError('');
+    try {
+      const changes = {
+        archived_at: null,
+        archived_by: null,
+        archive_reason: null,
+        subscription_status: 'pending',
+        operating_status: 'paused',
+        suspension_reason: 'Restored; subscription activation required',
+        subscription_updated_at: now,
+        subscription_updated_by: user.uid,
+      };
+      await updateDoc(doc(db, 'companies', company.id), changes);
+      setCompanies((current) => current.map((item) => item.id === company.id ? { ...item, ...changes } : item));
+    } catch (err) {
+      setError(friendlyError(err, 'Unable to restore this shop.'));
+    } finally {
+      setBusyId('');
+    }
+  }
+
   return (
     <div className="super-shell">
       <aside className="super-aside">
@@ -681,24 +752,25 @@ function SuperAdminApp({ user }: { user: User }) {
         </header>
         {error && <div className="banner error"><AlertTriangle size={16} />{error}</div>}
         <section className="super-metrics">
-          <div><span>Total shops</span><strong>{companies.length}</strong><small>Registered workspaces</small></div>
+          <div><span>Total shops</span><strong>{companies.length - archivedCount}</strong><small>Active tenant records</small></div>
           <div className="success"><span>Operating</span><strong>{activeCount}</strong><small>Subscription active</small></div>
           <div className="warning"><span>Due within 7 days</span><strong>{dueSoonCount}</strong><small>Including payments due today</small></div>
           <div className="danger"><span>Overdue</span><strong>{overdueCount}</strong><small>Needs subscription follow-up</small></div>
+          <div><span>Archived</span><strong>{archivedCount}</strong><small>Recoverable tenant records</small></div>
         </section>
         {view === 'shops' && <section className="shop-directory">
-          <div className="directory-head"><div><h2>Shop directory</h2><p>Changes take effect in the POS and back office immediately.</p></div><div className="directory-tools"><label className="search-box"><Search size={16} /><input value={queryText} onChange={(event) => setQueryText(event.target.value)} placeholder="Search shops" /></label><select value={filter} onChange={(event) => setFilter(event.target.value as typeof filter)}><option value="all">All statuses</option><option value="active">Active</option><option value="pending">Payment pending</option></select></div></div>
+          <div className="directory-head"><div><h2>Shop directory</h2><p>Changes take effect in the POS and back office immediately.</p></div><div className="directory-tools"><label className="search-box"><Search size={16} /><input value={queryText} onChange={(event) => setQueryText(event.target.value)} placeholder="Search shops" /></label><select value={filter} onChange={(event) => setFilter(event.target.value as typeof filter)}><option value="all">All statuses</option><option value="active">Active</option><option value="pending">Payment pending</option><option value="archived">Archived</option></select></div></div>
           <div className="shop-list">
             {visible.map((company) => {
-              const status = statusOf(company);
+              const status = company.archived_at ? 'archived' : statusOf(company);
               const activating = busyId === company.id;
               const schedule = dueState(company);
               return <article className="shop-row" key={company.id}>
                 <div className="shop-avatar">{(company.name || 'S').slice(0, 2).toUpperCase()}</div>
                 <div className="shop-identity"><strong>{company.name || 'Unnamed shop'}</strong><span>{company.id}</span><small>Plan: {company.plan || 'Starter'} · Joined {formatShortDate(company.created_at)}</small></div>
-                <small className={`due-label ${schedule.tone}`}>Next payment: {formatShortDate(schedule.due)} · {schedule.label}</small>
-                <span className={`subscription-badge ${status}`}><i />{status === 'active' ? 'Operating' : 'Payment pending'}</span>
-                <div className="shop-actions"><button className="record-button" disabled={activating} onClick={() => openPayment(company)}><CircleDollarSign size={16} /> Record payment</button><button className={status === 'active' ? 'pause-button' : 'activate-button'} disabled={activating} onClick={() => setCompanyAccess(company, status !== 'active')}><Power size={16} />{activating ? 'Updating...' : status === 'active' ? 'Pause shop' : 'Activate shop'}</button></div>
+                <small className={`due-label ${schedule.tone}`}>{company.archived_at ? `Archived ${formatShortDate(company.archived_at)}` : `Next payment: ${formatShortDate(schedule.due)} · ${schedule.label}`}</small>
+                <span className={`subscription-badge ${status}`}><i />{status === 'active' ? 'Operating' : status === 'archived' ? 'Archived' : 'Payment pending'}</span>
+                <div className="shop-actions">{status === 'archived' ? <button className="activate-button" disabled={activating} onClick={() => restoreCompany(company)}><RefreshCw size={16} />{activating ? 'Restoring...' : 'Restore shop'}</button> : <><button className="record-button" disabled={activating} onClick={() => openPayment(company)}><CircleDollarSign size={16} /> Record payment</button><button className={status === 'active' ? 'pause-button' : 'activate-button'} disabled={activating} onClick={() => setCompanyAccess(company, status !== 'active')}><Power size={16} />{activating ? 'Updating...' : status === 'active' ? 'Pause shop' : 'Activate shop'}</button><button className="pause-button" disabled={activating} onClick={() => archiveCompany(company)}><Lock size={16} /> Archive</button></>}</div>
               </article>;
             })}
             {!loading && visible.length === 0 && <div className="empty">No shops match this view.</div>}
@@ -1049,13 +1121,17 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
   const [importing, setImporting] = useState(false);
   const [message, setMessage] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [storeFilter, setStoreFilter] = useState('all');
   const [draft, setDraft] = useState({ name: '', category: '', newCategory: '', storeId: stores[0]?.id || '', price: '', cost: '', stock: '', minStock: '5' });
   const [editingId, setEditingId] = useState('');
   const [editDraft, setEditDraft] = useState({ name: '', category: '', storeId: '', price: '', cost: '', stock: '', minStock: '', barcode: '', sku: '' });
   const categoryNames = useMemo(() => Array.from(new Set([...categories.map((item) => item.name || ''), ...products.map((item) => item.category || '')].map((item) => item.trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b)), [categories, products]);
-  const selectedProducts = products.filter((item) => selectedIds.has(item.id));
-  const allProductsSelected = products.length > 0 && selectedProducts.length === products.length;
-  const inventoryColumns = '36px minmax(150px, 1.5fr) minmax(120px, 1fr) 100px 110px 110px 190px';
+  const visibleProducts = products.filter((item) =>
+    (storeFilter === 'all' || item.store_id === storeFilter) &&
+    `${item.name ?? ''} ${item.category ?? ''}`.toLowerCase().includes(queryText.toLowerCase()));
+  const selectedProducts = visibleProducts.filter((item) => selectedIds.has(item.id));
+  const allProductsSelected = visibleProducts.length > 0 && selectedProducts.length === visibleProducts.length;
+  const inventoryColumns = '36px minmax(140px, 1.4fr) minmax(110px, 1fr) minmax(110px, 1fr) 90px 100px 100px 190px';
 
   useEffect(() => {
     if (!draft.storeId && stores[0]?.id) setDraft((current) => ({ ...current, storeId: stores[0].id }));
@@ -1215,15 +1291,17 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
       const dataRows = table.slice(1).filter((row) => row.some((value) => value.trim()));
       if (!dataRows.length) throw new Error('No product rows were found.');
 
-      const existingByName = new Map(products.map((item) => [item.name?.trim().toLowerCase(), item]));
-      const existingByBarcode = new Map(products.filter((item) => item.barcode).map((item) => [item.barcode?.trim().toLowerCase(), item]));
-      const existingBySku = new Map(products.filter((item) => item.sku).map((item) => [item.sku?.trim().toLowerCase(), item]));
       const now = new Date().toISOString();
-      const storeId = stores[0]?.id || '';
-      if (!storeId) throw new Error('Create a store before importing products.');
+      const storeId = storeFilter;
+      if (storeId === 'all') throw new Error('Select one store before importing products.');
+      if (!stores.some((store) => store.id === storeId)) throw new Error('Select a valid store before importing products.');
 
       let imported = 0;
       let updated = 0;
+      const storeProducts = products.filter((item) => item.store_id === storeId);
+      const existingByName = new Map(storeProducts.map((item) => [item.name?.trim().toLowerCase(), item]));
+      const existingByBarcode = new Map(storeProducts.filter((item) => item.barcode).map((item) => [item.barcode?.trim().toLowerCase(), item]));
+      const existingBySku = new Map(storeProducts.filter((item) => item.sku).map((item) => [item.sku?.trim().toLowerCase(), item]));
       for (let start = 0; start < dataRows.length; start += 400) {
         const batch = writeBatch(db);
         const chunk = dataRows.slice(start, start + 400);
@@ -1289,9 +1367,12 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
       <div className="section-head">
         <div>
           <h2>Inventory</h2>
-          <p>Stock shown here is read from the active company collection.</p>
+          <p>See stock across the company or select one store to manage its separate inventory.</p>
         </div>
-        {canEdit ? <button className="primary" onClick={() => setShowForm((current) => !current)}><Plus size={16} /> {showForm ? 'Close form' : 'Add product'}</button> : <span className="pill"><Lock size={14} /> read only</span>}
+        {canEdit ? <button className="primary" onClick={() => {
+          if (!showForm && storeFilter !== 'all') setDraft((current) => ({ ...current, storeId: storeFilter }));
+          setShowForm((current) => !current);
+        }}><Plus size={16} /> {showForm ? 'Close form' : 'Add product'}</button> : <span className="pill"><Lock size={14} /> read only</span>}
       </div>
       {showForm && <form className="inventory-form" onSubmit={addProduct}>
         <label>Product name<input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} required /></label>
@@ -1307,6 +1388,10 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
       {message && <div className={`banner ${message === 'Product added.' || message === 'Product updated.' || message === 'Product deleted.' || message.startsWith('CSV imported:') || message.endsWith(' products deleted.') ? 'notice' : 'error'}`}>{message}</div>}
       <div className="toolbar">
         <div className="search-box"><Search size={16} /><input value={queryText} onChange={(event) => { setSelectedIds(new Set()); onQuery(event.target.value); }} placeholder="Search products" /></div>
+        <select aria-label="Filter inventory by store" value={storeFilter} onChange={(event) => { setStoreFilter(event.target.value); setSelectedIds(new Set()); }}>
+          <option value="all">All stores</option>
+          {stores.map((store) => <option key={store.id} value={store.id}>{store.name || store.id}</option>)}
+        </select>
         {canEdit && <label className="secondary import-button">
           <Upload size={16} /> {importing ? 'Importing...' : 'Import CSV'}
           <input type="file" accept=".csv,text/csv" onChange={importCsv} disabled={importing} />
@@ -1320,13 +1405,14 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
       </div>}
       <div className="data-table inventory-table">
         <div className="table-head" style={{ gridTemplateColumns: inventoryColumns }}>
-          <span>{canEdit && <input className="inventory-select" type="checkbox" aria-label="Select all products" checked={allProductsSelected} onChange={(event) => setSelectedIds(event.target.checked ? new Set(products.map((item) => item.id)) : new Set())} />}</span>
-          <span>Product</span><span>Category</span><span>Stock</span><span>Cost</span><span>Price</span><span>Actions</span>
+          <span>{canEdit && <input className="inventory-select" type="checkbox" aria-label="Select all products" checked={allProductsSelected} onChange={(event) => setSelectedIds(event.target.checked ? new Set(visibleProducts.map((item) => item.id)) : new Set())} />}</span>
+          <span>Product</span><span>Store</span><span>Category</span><span>Stock</span><span>Cost</span><span>Price</span><span>Actions</span>
         </div>
-        {products.map((item) => editingId === item.id ? (
+        {visibleProducts.map((item) => editingId === item.id ? (
           <div className="table-row inventory-edit-row" key={item.id} style={{ gridTemplateColumns: inventoryColumns }}>
             <span />
             <input value={editDraft.name} onChange={(event) => setEditDraft({ ...editDraft, name: event.target.value })} aria-label="Product name" />
+            <span>{stores.find((store) => store.id === item.store_id)?.name || item.store_id || 'Unassigned'}</span>
             <select value={editDraft.category} onChange={(event) => setEditDraft({ ...editDraft, category: event.target.value })}>
               <option value="">Uncategorised</option>
               {categoryNames.map((category) => <option key={category} value={category}>{category}</option>)}
@@ -1347,6 +1433,7 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
               return next;
             })} />}</span>
             <span>{item.name || item.id}</span>
+            <span>{stores.find((store) => store.id === item.store_id)?.name || item.store_id || 'Unassigned'}</span>
             <span>{item.category || 'Uncategorised'}</span>
             <span>{String(item.stock_quantity ?? 0)}</span>
             <span>${Number(item.cost ?? 0).toFixed(2)}</span>
@@ -1359,7 +1446,7 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
             </div>
           </div>
         ))}
-        {products.length === 0 && <div className="empty">No products found.</div>}
+        {visibleProducts.length === 0 && <div className="empty">No products found for this store and search.</div>}
       </div>
     </section>
   );
@@ -1445,6 +1532,36 @@ function Team({ companyId, companyName, actorRole, stores, team, canEdit, onChan
     onChanged();
   }
 
+  async function updateStore(member: TeamRow, storeId: string) {
+    if (!canEdit || member.role === 'owner' || !stores.some((store) => store.id === storeId) || member.store_id === storeId) return;
+    setBusy(true);
+    setMessage('');
+    try {
+      const registerId = `${storeId}_register`;
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'companies', companyId, 'users', member.id), {
+        store_id: storeId,
+        register_id: registerId,
+        updated_at: new Date().toISOString(),
+      });
+      batch.set(doc(db, 'user_memberships', member.id, 'companies', companyId), {
+        company_id: companyId,
+        user_id: member.id,
+        store_id: storeId,
+        register_id: registerId,
+        role: member.role ?? 'cashier',
+        updated_at: new Date(),
+      }, { merge: true });
+      await batch.commit();
+      setMessage('Employee store assignment updated. They will use the new store on their next sign-in.');
+      onChanged();
+    } catch (error) {
+      setMessage(friendlyError(error, 'Unable to update this employee store assignment.'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const roleOptions: Role[] = actorRole === 'owner' ? ['admin', 'manager', 'cashier'] : ['manager', 'cashier'];
 
   return (
@@ -1452,7 +1569,7 @@ function Team({ companyId, companyName, actorRole, stores, team, canEdit, onChan
       <div className="section-head">
         <div>
           <h2>Team & RBAC</h2>
-          <p>Only users in this company path are listed. Owner accounts cannot be downgraded here.</p>
+          <p>Assign staff to a store here. Changes apply on their next sign-in; owner accounts stay protected.</p>
         </div>
       </div>
       {canEdit && (
@@ -1474,7 +1591,10 @@ function Team({ companyId, companyName, actorRole, stores, team, canEdit, onChan
               <span>{member.email}</span>
             </div>
             <span className={`role-badge ${member.role ?? 'cashier'}`}>{roleLabel(member.role ?? 'cashier')}</span>
-            <select disabled={!canEdit || member.role === 'owner'} value={member.role ?? 'cashier'} onChange={(event) => updateRole(member, event.target.value as Role)}>
+            <select aria-label={`Store for ${member.name || member.email || member.id}`} disabled={!canEdit || member.role === 'owner' || busy} value={member.store_id ?? ''} onChange={(event) => updateStore(member, event.target.value)}>
+              {stores.map((store) => <option key={store.id} value={store.id}>{store.name || store.id}</option>)}
+            </select>
+            <select aria-label={`Role for ${member.name || member.email || member.id}`} disabled={!canEdit || member.role === 'owner' || busy} value={member.role ?? 'cashier'} onChange={(event) => updateRole(member, event.target.value as Role)}>
               {member.role === 'owner' && <option value="owner">Owner</option>}
               {roleOptions.map((role) => <option key={role} value={role}>{roleLabel(role)}</option>)}
             </select>

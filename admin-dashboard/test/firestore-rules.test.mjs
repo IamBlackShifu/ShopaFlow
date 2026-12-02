@@ -152,6 +152,30 @@ try {
     await assertSucceeds(batch.commit());
   });
 
+  await run('owner can reassign an employee store with a matching membership', async () => {
+    await seedCompany([{ uid: 'cashier-a', role: 'cashier' }]);
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      await setDoc(doc(context.firestore(), 'companies', companyId, 'stores', 'store-b'), {
+        id: 'store-b',
+        company_id: companyId,
+        name: 'Second store',
+      });
+    });
+    const db = testEnv.authenticatedContext(ownerId).firestore();
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'companies', companyId, 'users', 'cashier-a'), {
+      store_id: 'store-b',
+      register_id: 'store-b_register',
+    });
+    batch.set(doc(db, 'user_memberships', 'cashier-a', 'companies', companyId), {
+      company_id: companyId,
+      user_id: 'cashier-a',
+      store_id: 'store-b',
+      register_id: 'store-b_register',
+    }, { merge: true });
+    await assertSucceeds(batch.commit());
+  });
+
   await run('tenant and identity fields cannot be reassigned', async () => {
     await seedCompany([{ uid: 'cashier-a', role: 'cashier' }]);
     const db = testEnv.authenticatedContext(ownerId).firestore();
@@ -179,6 +203,34 @@ try {
       billing_currency: 'USD',
       payment_reference: 'TEST-001',
       payment_count: 1,
+    }));
+  });
+
+  await run('super admin can archive and restore a tenant; company owners cannot', async () => {
+    await seedCompany();
+    const superAdminDb = testEnv.authenticatedContext(superAdminId).firestore();
+    await assertSucceeds(updateDoc(doc(superAdminDb, 'companies', companyId), {
+      archived_at: '2026-12-02T00:00:00.000Z',
+      archived_by: superAdminId,
+      archive_reason: 'Archived by platform administrator',
+      subscription_status: 'pending',
+      operating_status: 'paused',
+      suspension_reason: 'Tenant archived by platform administrator',
+      subscription_updated_at: '2026-12-02T00:00:00.000Z',
+      subscription_updated_by: superAdminId,
+    }));
+    await assertFails(updateDoc(doc(superAdminDb, 'companies', companyId), {
+      subscription_status: 'active',
+      operating_status: 'active',
+    }));
+    await assertSucceeds(updateDoc(doc(superAdminDb, 'companies', companyId), {
+      archived_at: null,
+      archived_by: null,
+      archive_reason: null,
+    }));
+    const ownerDb = testEnv.authenticatedContext(ownerId).firestore();
+    await assertFails(updateDoc(doc(ownerDb, 'companies', companyId), {
+      archived_at: '2026-12-03T00:00:00.000Z',
     }));
   });
 

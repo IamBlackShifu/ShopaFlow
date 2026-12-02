@@ -93,12 +93,22 @@ service cloud.firestore {
         && request.resource.data.operating_status == 'paused';
       allow read: if isSuperAdmin() || isCompanyUser(companyId) || isCompanyOwner(companyId);
       allow update: if (isSuperAdmin()
+          && (
+            !('archived_at' in resource.data)
+            || resource.data.archived_at == null
+            || (request.resource.data.archived_at == null
+              && request.resource.data.subscription_status == 'pending'
+              && request.resource.data.operating_status == 'paused')
+          )
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'subscription_status',
             'operating_status',
             'subscription_updated_at',
             'subscription_updated_by',
             'suspension_reason',
+            'archived_at',
+            'archived_by',
+            'archive_reason',
             'subscription_started_at',
             'billing_cycle_days',
             'last_payment_at',
@@ -117,6 +127,9 @@ service cloud.firestore {
             'subscription_updated_at',
             'subscription_updated_by',
             'suspension_reason',
+            'archived_at',
+            'archived_by',
+            'archive_reason',
             'subscription_started_at',
             'billing_cycle_days',
             'last_payment_at',
