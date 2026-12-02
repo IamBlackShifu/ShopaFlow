@@ -47,6 +47,7 @@ import {
   Files,
   Upload,
   Pencil,
+  Trash2,
 } from 'lucide-react';
 import { auth, db, firebaseConfig } from './firebase';
 import { DocumentsPage, type CommercialDocument } from './DocumentsPage';
@@ -282,6 +283,12 @@ function LoginScreen() {
         {notice && <div className="banner notice"><CheckCircle2 size={16} />{notice}</div>}
         <button className="primary" disabled={busy}>{busy ? 'Working...' : resettingPassword ? 'Send reset link' : mode === 'login' ? 'Sign in' : 'Create owner account'}</button>
         {resettingPassword && <button className="text-button" type="button" onClick={() => { setResettingPassword(false); setError(''); setNotice(''); }}>Back to sign in</button>}
+        <a
+          className="secondary app-download"
+          href="https://infinitylinesofcode.com/wp-content/uploads/2026/12/app-release.apk"
+        >
+          Download ShopaFlow for Android
+        </a>
       </form>
     </main>
   );
@@ -1041,10 +1048,14 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
   const [busy, setBusy] = useState(false);
   const [importing, setImporting] = useState(false);
   const [message, setMessage] = useState('');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [draft, setDraft] = useState({ name: '', category: '', newCategory: '', storeId: stores[0]?.id || '', price: '', cost: '', stock: '', minStock: '5' });
   const [editingId, setEditingId] = useState('');
   const [editDraft, setEditDraft] = useState({ name: '', category: '', storeId: '', price: '', cost: '', stock: '', minStock: '', barcode: '', sku: '' });
   const categoryNames = useMemo(() => Array.from(new Set([...categories.map((item) => item.name || ''), ...products.map((item) => item.category || '')].map((item) => item.trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b)), [categories, products]);
+  const selectedProducts = products.filter((item) => selectedIds.has(item.id));
+  const allProductsSelected = products.length > 0 && selectedProducts.length === products.length;
+  const inventoryColumns = '36px minmax(150px, 1.5fr) minmax(120px, 1fr) 100px 110px 110px 190px';
 
   useEffect(() => {
     if (!draft.storeId && stores[0]?.id) setDraft((current) => ({ ...current, storeId: stores[0].id }));
@@ -1131,6 +1142,51 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
       onChanged();
     } catch (error) {
       setMessage(friendlyError(error, 'Unable to update the product. Please try again.'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteProducts(targets: ProductRow[]) {
+    if (!canEdit || busy || targets.length === 0) return;
+    const confirmation = targets.length === 1
+      ? `Delete "${targets[0].name || targets[0].id}"? This removes it from inventory but preserves sales history.`
+      : `Delete ${targets.length} selected products? This removes them from inventory but preserves sales history.`;
+    if (!window.confirm(confirmation)) return;
+
+    setBusy(true);
+    setMessage('');
+    let deletedCount = 0;
+    try {
+      const now = new Date().toISOString();
+      for (let start = 0; start < targets.length; start += 500) {
+        const batch = writeBatch(db);
+        const chunk = targets.slice(start, start + 500);
+        for (const item of chunk) {
+          batch.update(doc(db, 'companies', companyId, 'products', item.id), {
+            deleted_at: now,
+            updated_at: now,
+            sync_status: 'pending',
+            version: Number(item.version ?? 1) + 1,
+          });
+        }
+        await batch.commit();
+        deletedCount += chunk.length;
+      }
+      const deletedIds = new Set(targets.map((item) => item.id));
+      setSelectedIds((current) => new Set([...current].filter((id) => !deletedIds.has(id))));
+      setEditingId('');
+      setMessage(targets.length === 1 ? 'Product deleted.' : `${targets.length} products deleted.`);
+      onChanged();
+    } catch (error) {
+      if (deletedCount > 0) {
+        const deletedIds = new Set(targets.slice(0, deletedCount).map((item) => item.id));
+        setSelectedIds((current) => new Set([...current].filter((id) => !deletedIds.has(id))));
+        onChanged();
+        setMessage(`Unable to delete all selected products. ${deletedCount} of ${targets.length} were deleted. ${friendlyError(error, 'Please try again.')}`);
+      } else {
+        setMessage(friendlyError(error, 'Unable to delete the selected products. Please try again.'));
+      }
     } finally {
       setBusy(false);
     }
@@ -1248,20 +1304,28 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
         <label>Minimum stock<input type="number" min="0" step="any" value={draft.minStock} onChange={(event) => setDraft({ ...draft, minStock: event.target.value })} required /></label>
         <button className="primary" disabled={busy || !draft.storeId}>{busy ? 'Saving...' : 'Save product'}</button>
       </form>}
-      {message && <div className={`banner ${message === 'Product added.' || message === 'Product updated.' || message.startsWith('CSV imported:') ? 'notice' : 'error'}`}>{message}</div>}
+      {message && <div className={`banner ${message === 'Product added.' || message === 'Product updated.' || message === 'Product deleted.' || message.startsWith('CSV imported:') || message.endsWith(' products deleted.') ? 'notice' : 'error'}`}>{message}</div>}
       <div className="toolbar">
-        <div className="search-box"><Search size={16} /><input value={queryText} onChange={(event) => onQuery(event.target.value)} placeholder="Search products" /></div>
+        <div className="search-box"><Search size={16} /><input value={queryText} onChange={(event) => { setSelectedIds(new Set()); onQuery(event.target.value); }} placeholder="Search products" /></div>
         {canEdit && <label className="secondary import-button">
           <Upload size={16} /> {importing ? 'Importing...' : 'Import CSV'}
           <input type="file" accept=".csv,text/csv" onChange={importCsv} disabled={importing} />
         </label>}
       </div>
+      {canEdit && selectedProducts.length > 0 && <div className="inventory-selection-toolbar">
+        <span>{selectedProducts.length} selected</span>
+        <button className="danger-button" type="button" disabled={busy} onClick={() => deleteProducts(selectedProducts)}>
+          <Trash2 size={15} /> Delete selected
+        </button>
+      </div>}
       <div className="data-table inventory-table">
-        <div className="table-head" style={{ gridTemplateColumns: 'minmax(150px, 1.5fr) minmax(120px, 1fr) 100px 110px 110px 170px' }}>
+        <div className="table-head" style={{ gridTemplateColumns: inventoryColumns }}>
+          <span>{canEdit && <input className="inventory-select" type="checkbox" aria-label="Select all products" checked={allProductsSelected} onChange={(event) => setSelectedIds(event.target.checked ? new Set(products.map((item) => item.id)) : new Set())} />}</span>
           <span>Product</span><span>Category</span><span>Stock</span><span>Cost</span><span>Price</span><span>Actions</span>
         </div>
         {products.map((item) => editingId === item.id ? (
-          <div className="table-row inventory-edit-row" key={item.id} style={{ gridTemplateColumns: 'minmax(150px, 1.5fr) minmax(120px, 1fr) 100px 110px 110px 170px' }}>
+          <div className="table-row inventory-edit-row" key={item.id} style={{ gridTemplateColumns: inventoryColumns }}>
+            <span />
             <input value={editDraft.name} onChange={(event) => setEditDraft({ ...editDraft, name: event.target.value })} aria-label="Product name" />
             <select value={editDraft.category} onChange={(event) => setEditDraft({ ...editDraft, category: event.target.value })}>
               <option value="">Uncategorised</option>
@@ -1276,13 +1340,23 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
             </div>
           </div>
         ) : (
-          <div className="table-row" key={item.id} style={{ gridTemplateColumns: 'minmax(150px, 1.5fr) minmax(120px, 1fr) 100px 110px 110px 170px' }}>
+          <div className="table-row" key={item.id} style={{ gridTemplateColumns: inventoryColumns }}>
+            <span>{canEdit && <input className="inventory-select" type="checkbox" aria-label={`Select ${item.name || 'product'}`} checked={selectedIds.has(item.id)} onChange={(event) => setSelectedIds((current) => {
+              const next = new Set(current);
+              if (event.target.checked) next.add(item.id); else next.delete(item.id);
+              return next;
+            })} />}</span>
             <span>{item.name || item.id}</span>
             <span>{item.category || 'Uncategorised'}</span>
             <span>{String(item.stock_quantity ?? 0)}</span>
             <span>${Number(item.cost ?? 0).toFixed(2)}</span>
             <span>${Number(item.price ?? 0).toFixed(2)}</span>
-            <div>{canEdit && <button className="secondary row-edit-button" type="button" onClick={() => startEdit(item)}><Pencil size={14} /> Edit</button>}</div>
+            <div className="row-actions">
+              {canEdit && <>
+                <button className="secondary row-edit-button" type="button" disabled={busy} onClick={() => startEdit(item)}><Pencil size={14} /> Edit</button>
+                <button className="danger-button row-delete-button" type="button" disabled={busy} aria-label={`Delete ${item.name || 'product'}`} onClick={() => deleteProducts([item])}><Trash2 size={14} /> Delete</button>
+              </>}
+            </div>
           </div>
         ))}
         {products.length === 0 && <div className="empty">No products found.</div>}

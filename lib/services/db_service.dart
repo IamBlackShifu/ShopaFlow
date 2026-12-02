@@ -118,6 +118,8 @@ class DatabaseService {
         payment_method TEXT NOT NULL,
         sale_date TEXT NOT NULL,
         receipt_number TEXT NOT NULL,
+        sale_type TEXT NOT NULL DEFAULT 'completed',
+        allow_negative_sale INTEGER NOT NULL DEFAULT 0,
         created_at TEXT,
         created_by TEXT DEFAULT '$defaultUserId',
         sync_status TEXT NOT NULL DEFAULT '$_pendingSync',
@@ -288,6 +290,10 @@ class DatabaseService {
   Future<void> _addSaleAuditColumns(DatabaseExecutor db) async {
     await _addColumnIfMissing(db, 'sales', 'sale_status',
         "TEXT NOT NULL DEFAULT 'completed'");
+    await _addColumnIfMissing(
+        db, 'sales', 'sale_type', "TEXT NOT NULL DEFAULT 'completed'");
+    await _addColumnIfMissing(
+        db, 'sales', 'allow_negative_sale', 'INTEGER NOT NULL DEFAULT 0');
     await _addColumnIfMissing(db, 'sales', 'sold_by', 'TEXT');
     await _addColumnIfMissing(db, 'sales', 'approved_by', 'TEXT');
     await _addColumnIfMissing(db, 'sales', 'approval_reason', 'TEXT');
@@ -660,8 +666,7 @@ class DatabaseService {
               'pending');
       final existingOperatingStatus = existingCompany.isEmpty
           ? 'paused'
-          : (existingCompany.first['operating_status']?.toString() ??
-              'paused');
+          : (existingCompany.first['operating_status']?.toString() ?? 'paused');
       final existingSuspensionReason = existingCompany.isEmpty
           ? 'Awaiting subscription activation'
           : (existingCompany.first['suspension_reason']?.toString() ?? '');
@@ -1142,6 +1147,11 @@ class DatabaseService {
     sale['version'] ??= 1;
     sale['sale_status'] ??= 'completed';
     sale['sold_by'] ??= _userId;
+    final allowNegative = sale['allow_negative_sale'] == true ||
+        sale['allow_negative_sale'] == 1 ||
+        sale['sale_type'] == 'negative';
+    sale['sale_type'] ??= allowNegative ? 'negative' : 'completed';
+    sale['allow_negative_sale'] = allowNegative ? 1 : 0;
 
     return await db.transaction((txn) async {
       final saleId = await txn.insert('sales', sale);
@@ -1196,9 +1206,6 @@ class DatabaseService {
 
         final available =
             (productRow['stock_quantity'] as num?)?.toDouble() ?? 0.0;
-        final allowNegative =
-            sale['allow_negative_sale'] == true ||
-            sale['sale_type'] == 'negative';
         if (!allowNegative && available + 0.000001 < quantity) {
           throw InsufficientStockException(
             productId: productId,

@@ -22,6 +22,9 @@ label { display: grid; gap: 6px; font-weight: 700; color: #344256; font-size: 13
 .text-button { padding: 2px 0; background: transparent; color: #176b4d; justify-self: start; }
 .text-button:hover { text-decoration: underline; }
 .forgot-link { justify-self: end; margin-top: -7px; font-size: 13px; }
+.app-download { display: flex; align-items: center; justify-content: center; min-height: 44px; text-decoration: none; }
+.app-download:hover { background: #f8fafc; }
+.app-download:focus-visible { outline: 3px solid rgba(31, 122, 90, .3); outline-offset: 2px; }
 .banner { display: flex; align-items: center; gap: 8px; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
 .error { color: #b42318; background: #fff1f0; border: 1px solid #ffd3ce; }
 .notice { color: #176b4d; background: #ecfdf3; border: 1px solid #bbebcf; }
@@ -77,6 +80,10 @@ section { background: #fff; border: 1px solid #e2e6ee; border-radius: 10px; padd
 .toolbar { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .import-button { position: relative; cursor: pointer; display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
 .import-button input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.inventory-selection-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: -2px 0 12px; color: #526070; font-size: 14px; font-weight: 700; }
+.inventory-select { width: 16px; height: 16px; margin: 0; accent-color: #176b4d; cursor: pointer; }
+.danger-button { background: #fff1f0; border: 1px solid #ffd3ce; color: #b42318; }
+.row-delete-button { padding: 8px 10px; }
 .inventory-edit-row input, .inventory-edit-row select { min-width: 0; }
 .row-actions { display: flex; gap: 6px; }
 .row-actions button { padding: 8px 10px; }

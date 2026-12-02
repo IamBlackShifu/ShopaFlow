@@ -57,6 +57,8 @@ On this Windows workstation, prefer `./tool/deploy-firebase.ps1`; it performs th
 
 This deploys only static Hosting and Firestore rules. It does not deploy the legacy `functions/` folder and does not require the Blaze plan. The back office URL is `https://shopaflow.web.app`.
 
+The sign-in page links to the Android APK hosted by the parent company at `https://infinitylinesofcode.com/wp-content/uploads/2026/12/app-release.apk`. Firebase Hosting on the current Spark plan rejects executable APK uploads, so the APK is served from the parent website instead.
+
 Run the RBAC emulator suite from the repository root with:
 
 ```powershell

@@ -239,19 +239,20 @@ class AuthSessionModel extends ChangeNotifier {
   }
 
   void _applyCompanyAccess(Map<String, dynamic>? data, {bool notify = false}) {
-    _subscriptionStatus =
-        (data?['subscription_status'] ?? _subscriptionStatus)
-            .toString()
-            .toLowerCase();
-    _operatingStatus =
-        (data?['operating_status'] ?? _operatingStatus).toString().toLowerCase();
+    _subscriptionStatus = (data?['subscription_status'] ?? _subscriptionStatus)
+        .toString()
+        .toLowerCase();
+    _operatingStatus = (data?['operating_status'] ?? _operatingStatus)
+        .toString()
+        .toLowerCase();
     _suspensionReason =
         (data?['suspension_reason'] ?? _suspensionReason).toString();
     _subscriptionDueDate = _parseSubscriptionDate(
-      data?['subscription_due_date'] ??
-          data?['next_due_date'] ??
-          data?['subscription_expires_at'],
-    ) ?? _subscriptionDueDate;
+          data?['subscription_due_date'] ??
+              data?['next_due_date'] ??
+              data?['subscription_expires_at'],
+        ) ??
+        _subscriptionDueDate;
     _subscriptionResolved = true;
     if (data != null) {
       _persistSubscriptionCache();
@@ -282,14 +283,11 @@ class AuthSessionModel extends ChangeNotifier {
   }
 
   Future<void> _loadCachedSubscription(SharedPreferences prefs) async {
-    _subscriptionStatus =
-        prefs.getString(_subscriptionStatusKey) ?? 'pending';
-    _operatingStatus =
-        prefs.getString(_operatingStatusKey) ?? 'paused';
+    _subscriptionStatus = prefs.getString(_subscriptionStatusKey) ?? 'pending';
+    _operatingStatus = prefs.getString(_operatingStatusKey) ?? 'paused';
     _suspensionReason = prefs.getString(_subscriptionReasonKey) ?? '';
     final dueDate = prefs.getString(_subscriptionDueDateKey);
-    _subscriptionDueDate =
-        dueDate == null ? null : DateTime.tryParse(dueDate);
+    _subscriptionDueDate = dueDate == null ? null : DateTime.tryParse(dueDate);
     _subscriptionResolved = true;
   }
 
@@ -642,10 +640,8 @@ Future<void> main() async {
     // Firebase is optional until the project is configured with FlutterFire.
   }
   if (Firebase.apps.isNotEmpty) {
-    await FirebaseCrashlytics.instance
-        .setCrashlyticsCollectionEnabled(true);
-    FlutterError.onError =
-        FirebaseCrashlytics.instance.recordFlutterFatalError;
+    await FirebaseCrashlytics.instance.setCrashlyticsCollectionEnabled(true);
+    FlutterError.onError = FirebaseCrashlytics.instance.recordFlutterFatalError;
   }
   runApp(const ShopaFlowApp());
 }
@@ -1683,7 +1679,8 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
         curve: Curves.easeInOut,
       );
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Enter a shop name before completing setup.')),
+        const SnackBar(
+            content: Text('Enter a shop name before completing setup.')),
       );
       return;
     }
@@ -2232,8 +2229,7 @@ class MainScreen extends StatefulWidget {
   State<MainScreen> createState() => _MainScreenState();
 }
 
-class _MainScreenState extends State<MainScreen>
-    with WidgetsBindingObserver {
+class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   static const _backOfficeUrl = String.fromEnvironment(
     'BACK_OFFICE_URL',
     defaultValue: 'https://shopaflow.web.app',
@@ -2552,7 +2548,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   bool get _isButchery => _businessMode.isButchery;
   double get _quantityStep => _isButchery ? 0.25 : 1.0;
 
-  Future<void> _printReceipt(
+  Future<bool> _printReceipt(
       Map<String, dynamic> sale, List<Map<String, dynamic>> items) async {
     try {
       final printerManager = context.read<PrinterManager>();
@@ -2560,7 +2556,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
       // Try printer if connected (either Bluetooth or Sunmi)
       if (printerManager.isConnected) {
-        await printerManager.printReceipt(
+        return await printerManager.printReceipt(
           receiptNumber: sale['receipt_number'] ?? '',
           saleDate:
               DateTime.parse(sale['sale_date'] ?? DateTime.now().toString()),
@@ -2591,7 +2587,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                   pw.Text('Date: ${sale['sale_date']}'),
                   pw.Divider(),
                   ...items.map((item) => pw.Text(
-                      '${item['quantity']} x ${item['product_id']} @ ${item['unit_price']}')),
+                      '${item['quantity']} x ${item['name'] ?? item['product_id']} @ ${item['unit_price']}')),
                   pw.Divider(),
                   pw.Text('Total: ${sale['total_amount']}',
                       style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
@@ -2603,11 +2599,12 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
             },
           ),
         );
-        await Printing.layoutPdf(
+        return await Printing.layoutPdf(
             onLayout: (PdfPageFormat format) async => pdf.save());
       }
     } catch (e) {
-      // Ignore print errors, just save sale
+      debugPrint('Receipt printing failed: $e');
+      return false;
     }
   }
 
@@ -2859,7 +2856,6 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       _snack('Checkout is already in progress.');
       return;
     }
-    _checkoutInProgress = true;
     if (!context.read<AuthSessionModel>().canSell) {
       _snack('You do not have permission to sell.');
       return;
@@ -2868,113 +2864,121 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       _snack('Cart is empty');
       return;
     }
-    final currentTotal = totalUSD;
-    final auth = context.read<AuthSessionModel>();
-    final negativeItems = _cartNotifier.value.where((cartItem) {
-      final stock = asDouble(cartItem['stock']);
-      final qty = asDouble(cartItem['qty']);
-      return qty > stock + 0.000001;
-    }).toList();
-    Map<String, String>? negativeApproval = _negativeSaleApproval;
-    if (negativeItems.isNotEmpty && negativeApproval == null) {
-      if (auth.canManageInventory) {
-        negativeApproval = {
-          'approved_by':
-              '${auth.ownerName.isEmpty ? auth.role : auth.ownerName} (${auth.userId})',
-          'approval_reason': 'Manager or owner authorised negative sale',
-        };
-      } else {
-        negativeApproval = await _showNegativeSaleApproval();
-        if (negativeApproval == null) {
-          _checkoutInProgress = false;
-          return;
+    _checkoutInProgress = true;
+    try {
+      final currentTotal = totalUSD;
+      final auth = context.read<AuthSessionModel>();
+      final negativeItems = _cartNotifier.value.where((cartItem) {
+        final stock = asDouble(cartItem['stock']);
+        final qty = asDouble(cartItem['qty']);
+        return qty > stock + 0.000001;
+      }).toList();
+      Map<String, String>? negativeApproval = _negativeSaleApproval;
+      if (negativeItems.isNotEmpty && negativeApproval == null) {
+        if (auth.canManageInventory) {
+          negativeApproval = {
+            'approved_by':
+                '${auth.ownerName.isEmpty ? auth.role : auth.ownerName} (${auth.userId})',
+            'approval_reason': 'Manager or owner authorised negative sale',
+          };
+        } else {
+          negativeApproval = await _showNegativeSaleApproval();
+          if (!mounted || negativeApproval == null) return;
         }
       }
-    }
-    final method = await showDialog<String>(
-        context: context, builder: (_) => _PaymentDialog(total: currentTotal));
-    if (method == null) {
-      _checkoutInProgress = false;
-      return;
-    }
-    final sale = {
-      'total_amount': currentTotal,
-      'payment_method': method,
-      'sale_date': DateTime.now().toIso8601String(),
-      'receipt_number': 'RCP${DateTime.now().millisecondsSinceEpoch}',
-      'sold_by': auth.userId,
-      'sale_type': negativeItems.isNotEmpty ? 'negative' : 'completed',
-      'allow_negative_sale': negativeItems.isNotEmpty,
-      if (negativeApproval != null) 'approved_by': negativeApproval['approved_by'],
-      if (negativeApproval != null)
-        'approval_reason': negativeApproval['approval_reason'],
-    };
-    final items = _cartNotifier.value
-        .map((c) => ({
-              'product_id': c['id'],
-              'quantity': c['qty'],
-              'unit_price': c['price'],
-              'total_price': asDouble(c['price']) * asDouble(c['qty'])
-            }))
-        .toList();
+      final method = await showDialog<String>(
+          context: context,
+          builder: (_) => _PaymentDialog(total: currentTotal));
+      if (method == null) return;
+      final sale = {
+        'total_amount': currentTotal,
+        'payment_method': method,
+        'sale_date': DateTime.now().toIso8601String(),
+        'receipt_number': 'RCP${DateTime.now().millisecondsSinceEpoch}',
+        'sold_by': auth.userId,
+        'sale_type': negativeItems.isNotEmpty ? 'negative' : 'completed',
+        'allow_negative_sale': negativeItems.isNotEmpty,
+        if (negativeApproval != null)
+          'approved_by': negativeApproval['approved_by'],
+        if (negativeApproval != null)
+          'approval_reason': negativeApproval['approval_reason'],
+      };
+      final items = _cartNotifier.value
+          .map((c) => ({
+                'product_id': c['id'],
+                'quantity': c['qty'],
+                'unit_price': c['price'],
+                'total_price': asDouble(c['price']) * asDouble(c['qty'])
+              }))
+          .toList();
 
-    // Create items with names for printing
-    final itemsWithNames = _cartNotifier.value
-        .map((c) => ({
-              'product_id': c['id'],
-              'name': c['name'],
-              'quantity': c['qty'],
-              'unit_price': c['price'],
-              'total_price': asDouble(c['price']) * asDouble(c['qty'])
-            }))
-        .toList();
+      // Create items with names for printing
+      final itemsWithNames = _cartNotifier.value
+          .map((c) => ({
+                'product_id': c['id'],
+                'name': c['name'],
+                'quantity': c['qty'],
+                'unit_price': c['price'],
+                'total_price': asDouble(c['price']) * asDouble(c['qty'])
+              }))
+          .toList();
 
-    try {
-      await db.addSale(sale, items);
-    } on InsufficientStockException catch (error) {
-      _checkoutInProgress = false;
-      _snack(error.toString());
-      await _load();
-      if (mounted) setState(() => _showCart = true);
-      return;
-    } on StateError catch (error) {
-      _checkoutInProgress = false;
-      _snack(error.message);
-      await _load();
-      if (mounted) setState(() => _showCart = true);
-      return;
-    }
-    // Try to print receipt if printer is connected, but always save sale
-    _printReceipt(sale, itemsWithNames);
-    for (final c in _cartNotifier.value) {
-      final prodIdx = _products.indexWhere((p) => p['id'] == c['id']);
-      if (prodIdx != -1) {
-        _products[prodIdx]['stock_quantity'] =
-            asDouble(_products[prodIdx]['stock_quantity']) - asDouble(c['qty']);
+      try {
+        await db.addSale(sale, items);
+      } on InsufficientStockException catch (error) {
+        _snack(error.toString());
+        await _load();
+        if (mounted) setState(() => _showCart = true);
+        return;
+      } on StateError catch (error) {
+        _snack(error.message);
+        await _load();
+        if (mounted) setState(() => _showCart = true);
+        return;
+      } catch (error) {
+        debugPrint('Checkout could not be confirmed: $error');
+        _snack(
+            'Checkout could not be confirmed. Check sales history before retrying.');
+        await _load();
+        if (mounted) setState(() => _showCart = true);
+        return;
       }
+      // The sale is already committed; printing must not undo the transaction.
+      for (final c in _cartNotifier.value) {
+        final prodIdx = _products.indexWhere((p) => p['id'] == c['id']);
+        if (prodIdx != -1) {
+          _products[prodIdx]['stock_quantity'] =
+              asDouble(_products[prodIdx]['stock_quantity']) -
+                  asDouble(c['qty']);
+        }
+      }
+      _cartNotifier.value = [];
+      _negativeSaleApproval = null;
+      setState(() {
+        query = '';
+        _searchReset++;
+        _showCart = false;
+      });
+      final receiptPrinted = await _printReceipt(sale, itemsWithNames);
+      _load();
+      if (!mounted) return;
+      showDialog(
+          context: context,
+          builder: (_) => AlertDialog(
+                title: const Text('Payment Successful'),
+                content: Text('Receipt: ${sale['receipt_number']}\n'
+                    'Total: \$${currentTotal.toStringAsFixed(2)}\n'
+                    'Payment method: $method\n\n'
+                    '${receiptPrinted ? 'Receipt sent to printer.' : 'Sale saved, but the receipt was not printed. Reprint it from Transactions.'}'),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('OK'))
+                ],
+              ));
+    } finally {
+      _checkoutInProgress = false;
     }
-    _cartNotifier.value = [];
-    _negativeSaleApproval = null;
-    _checkoutInProgress = false;
-    setState(() {
-      query = '';
-      _searchReset++;
-      _showCart = false;
-    });
-    _load();
-    if (!mounted) return;
-    showDialog(
-        context: context,
-        builder: (_) => AlertDialog(
-              title: const Text('Payment Successful'),
-              content: Text(
-                  'Total: \$${currentTotal.toStringAsFixed(2)}\nPayment method: $method\n\nReady for next customer!'),
-              actions: [
-                TextButton(
-                    onPressed: () => Navigator.pop(context),
-                    child: const Text('OK'))
-              ],
-            ));
   }
 
   @override
@@ -3769,9 +3773,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await db.upsertLocalCompanyProfile(
       companyId: auth.companyId,
       storeId: auth.storeId,
-      companyName: auth.companyName.isEmpty
-          ? _nameCtrl.text
-          : auth.companyName,
+      companyName: auth.companyName.isEmpty ? _nameCtrl.text : auth.companyName,
       ownerName: auth.ownerName,
       email: auth.email,
       userId: auth.userId,
@@ -4799,8 +4801,7 @@ class _ProductsScreenState extends State<ProductsScreen> {
       if (bytes != null) {
         csvContent = utf8.decode(bytes, allowMalformed: true);
       } else if (file.path != null) {
-        csvContent =
-            await File(file.path!).readAsString(encoding: utf8);
+        csvContent = await File(file.path!).readAsString(encoding: utf8);
       } else {
         throw 'Could not read the selected CSV file';
       }
@@ -4821,9 +4822,8 @@ class _ProductsScreenState extends State<ProductsScreen> {
       List<List<dynamic>> csvTable =
           const CsvToListConverter().convert(csvContent);
       if (csvTable.isEmpty) throw 'CSV is empty';
-      final header = csvTable.first
-          .map((e) => e.toString().trim().toLowerCase())
-          .toList();
+      final header =
+          csvTable.first.map((e) => e.toString().trim().toLowerCase()).toList();
       int column(String name, {int fallback = -1}) {
         final index = header.indexWhere((value) =>
             value == name ||
@@ -4841,9 +4841,12 @@ class _ProductsScreenState extends State<ProductsScreen> {
       final barcodeIndex = column('barcode', fallback: 6);
       final categoryIndex = column('category', fallback: 7);
       final skuIndex = column('sku', fallback: 8);
-      final dataRows = csvTable.skip(1).where((row) =>
-          row.isNotEmpty &&
-          row.any((value) => value?.toString().trim().isNotEmpty == true)).toList();
+      final dataRows = csvTable
+          .skip(1)
+          .where((row) =>
+              row.isNotEmpty &&
+              row.any((value) => value?.toString().trim().isNotEmpty == true))
+          .toList();
       if (dataRows.isEmpty) throw 'No data rows';
 
       int imported = 0, errors = 0;
@@ -4852,13 +4855,11 @@ class _ProductsScreenState extends State<ProductsScreen> {
       for (int i = 0; i < dataRows.length; i++) {
         try {
           final row = dataRows[i];
-          String valueAt(int index) =>
-              index >= 0 && index < row.length
-                  ? row[index]?.toString().trim() ?? ''
-                  : '';
+          String valueAt(int index) => index >= 0 && index < row.length
+              ? row[index]?.toString().trim() ?? ''
+              : '';
           final name = valueAt(nameIndex);
-          if (name.isEmpty)
-            throw 'Row ${i + 2}: Name is required';
+          if (name.isEmpty) throw 'Row ${i + 2}: Name is required';
 
           final barcodeValue = valueAt(barcodeIndex);
           final skuValue = valueAt(skuIndex);
@@ -5140,18 +5141,21 @@ class _ReportsScreenState extends State<ReportsScreen>
     }
   }
 
-  Future<void> _reprintSale(Map<String, dynamic> sale, List<Map<String, dynamic>> items) async {
+  Future<void> _reprintSale(
+      Map<String, dynamic> sale, List<Map<String, dynamic>> items) async {
     try {
       final printer = context.read<PrinterManager>();
       final store = context.read<StoreInfoModel>();
-      final printItems = items.map((item) => ({
-            'name': item['product_name']?.toString() ?? 'Item',
-            'quantity': item['quantity'],
-            'total_price': item['total_price'],
-          })).toList();
+      final printItems = items
+          .map((item) => ({
+                'name': item['product_name']?.toString() ?? 'Item',
+                'quantity': item['quantity'],
+                'total_price': item['total_price'],
+              }))
+          .toList();
       await printer.printReceipt(
-        receiptNumber: sale['receipt_number']?.toString() ??
-            'Sale #${sale['id']}',
+        receiptNumber:
+            sale['receipt_number']?.toString() ?? 'Sale #${sale['id']}',
         saleDate: DateTime.parse(sale['sale_date']),
         items: printItems,
         total: (sale['total_amount'] as num).toDouble(),
@@ -5228,11 +5232,13 @@ class _ReportsScreenState extends State<ReportsScreen>
             reason: reasonController.text,
             approvedBy: approvedByController.text,
           );
-      await FirebaseSyncService(databaseService: context.read<DatabaseService>())
+      await FirebaseSyncService(
+              databaseService: context.read<DatabaseService>())
           .syncPendingChanges(retryFailed: true);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Receipt cancelled and stock restored.')),
+          const SnackBar(
+              content: Text('Receipt cancelled and stock restored.')),
         );
         await _loadReportsData();
       }
@@ -5300,7 +5306,8 @@ class _ReportsScreenState extends State<ReportsScreen>
                         context.read<BusinessModeModel>().isButchery;
                     return ListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: Text(item['product_name']?.toString() ?? 'Unknown'),
+                      title:
+                          Text(item['product_name']?.toString() ?? 'Unknown'),
                       subtitle: Text(
                           'Qty: ${formatQuantityDisplay(asDouble(item['quantity']), isWeight: isButchery)} @ \$${asDouble(item['unit_price']).toStringAsFixed(2)}'),
                       trailing: Text(
