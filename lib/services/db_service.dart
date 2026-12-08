@@ -934,6 +934,10 @@ class DatabaseService {
     int? localId,
   }) async {
     final now = DateTime.now().toIso8601String();
+    final syncPayload = Map<String, dynamic>.from(payload);
+    if (entityType == 'product' && operation != 'create') {
+      syncPayload.remove('stock_quantity');
+    }
     await db.insert('sync_queue', {
       'id': _newSyncId('sync'),
       'company_id': payload['company_id'] ?? _companyId,
@@ -942,7 +946,7 @@ class DatabaseService {
       'entity_id': entityId,
       'local_id': localId,
       'operation': operation,
-      'payload_json': jsonEncode(payload),
+      'payload_json': jsonEncode(syncPayload),
       'status': _pendingSync,
       'retry_count': 0,
       'created_at': now,
@@ -1045,12 +1049,122 @@ class DatabaseService {
     });
   }
 
+  Future<double> restockProduct(
+    int id,
+    double quantity, {
+    String? reason,
+  }) async {
+    if (!quantity.isFinite || quantity <= 0) {
+      throw ArgumentError.value(
+        quantity,
+        'quantity',
+        'Must be a finite value greater than zero.',
+      );
+    }
+
+    final db = await database;
+    final now = DateTime.now().toIso8601String();
+    return db.transaction((txn) async {
+      final products = await txn.query(
+        'products',
+        where:
+            'id = ? AND company_id = ? AND store_id = ? AND deleted_at IS NULL',
+        whereArgs: [id, _companyId, _storeId],
+        limit: 1,
+      );
+      if (products.isEmpty) {
+        throw StateError('Product does not belong to the active store.');
+      }
+
+      final product = products.first;
+      final productSyncId = product['sync_id']?.toString();
+      if (productSyncId == null || productSyncId.isEmpty) {
+        throw StateError('Product is missing its sync identifier.');
+      }
+
+      await txn.rawUpdate(
+        '''
+        UPDATE products
+        SET stock_quantity = stock_quantity + ?,
+            updated_at = ?,
+            sync_status = ?,
+            version = version + 1
+        WHERE id = ? AND company_id = ? AND store_id = ? AND deleted_at IS NULL
+        ''',
+        [quantity, now, _pendingSync, id, _companyId, _storeId],
+      );
+
+      final updatedProducts = await txn.query(
+        'products',
+        where: 'id = ? AND company_id = ? AND store_id = ?',
+        whereArgs: [id, _companyId, _storeId],
+        limit: 1,
+      );
+      final updatedProduct = updatedProducts.first;
+
+      final movement = <String, dynamic>{
+        'sync_id': _newSyncId('mov'),
+        'company_id': _companyId,
+        'store_id': _storeId,
+        'product_id': id,
+        'product_sync_id': productSyncId,
+        'movement_type': 'restock',
+        'quantity_delta': quantity,
+        'reason': reason?.trim().isNotEmpty == true
+            ? reason!.trim()
+            : 'Stock received',
+        'created_at': now,
+        'created_by': _userId,
+        'sync_status': _pendingSync,
+        'version': 1,
+      };
+      final movementId = await txn.insert('inventory_movements', movement);
+      final movementRow = await txn.query(
+        'inventory_movements',
+        where: 'id = ?',
+        whereArgs: [movementId],
+        limit: 1,
+      );
+      await _enqueueSyncChange(
+        txn,
+        'inventory_movement',
+        movement['sync_id'].toString(),
+        'create',
+        movementRow.first,
+        localId: movementId,
+      );
+
+      return (updatedProduct['stock_quantity'] as num).toDouble();
+    });
+  }
+
   Future<int> updateProduct(int id, Map<String, dynamic> product) async {
     final db = await database;
-    product['updated_at'] = DateTime.now().toIso8601String();
-    product['sync_status'] = _pendingSync;
+    final now = DateTime.now().toIso8601String();
 
     return await db.transaction((txn) async {
+      final existingRows = await txn.query(
+        'products',
+        columns: ['sync_id', 'stock_quantity'],
+        where: 'id = ? AND company_id = ? AND store_id = ?',
+        whereArgs: [id, _companyId, _storeId],
+        limit: 1,
+      );
+      if (existingRows.isEmpty) return 0;
+
+      final existing = existingRows.first;
+      final previousStock =
+          (existing['stock_quantity'] as num?)?.toDouble() ?? 0;
+      final requestedStock = product.containsKey('stock_quantity')
+          ? double.tryParse(product['stock_quantity']?.toString() ?? '')
+          : previousStock;
+      if (requestedStock == null || !requestedStock.isFinite) {
+        throw ArgumentError('Product stock must be a finite number.');
+      }
+
+      product['stock_quantity'] = requestedStock;
+      product['updated_at'] = now;
+      product['sync_status'] = _pendingSync;
       final updated = await txn.update(
         'products',
         product,
@@ -1058,7 +1172,9 @@ class DatabaseService {
         whereArgs: [id, _companyId, _storeId],
       );
       await txn.rawUpdate(
-          'UPDATE products SET version = version + 1 WHERE id = ?', [id]);
+        'UPDATE products SET version = version + 1 WHERE id = ?',
+        [id],
+      );
       final row = await txn.query(
         'products',
         where: 'id = ? AND company_id = ? AND store_id = ?',
@@ -1066,8 +1182,39 @@ class DatabaseService {
         limit: 1,
       );
       if (row.isNotEmpty) {
+        final productSyncId = row.first['sync_id']?.toString();
+        final quantityDelta = requestedStock - previousStock;
+        if (productSyncId == null || productSyncId.isEmpty) {
+          throw StateError('Product is missing its sync identifier.');
+        }
+        if (quantityDelta != 0) {
+          final movement = <String, dynamic>{
+            'sync_id': _newSyncId('mov'),
+            'company_id': _companyId,
+            'store_id': _storeId,
+            'product_id': id,
+            'product_sync_id': productSyncId,
+            'movement_type': 'adjustment',
+            'quantity_delta': quantityDelta,
+            'reason': 'Stock manually adjusted',
+            'created_at': now,
+            'created_by': _userId,
+            'sync_status': _pendingSync,
+            'version': 1,
+          };
+          final movementLocalId =
+              await txn.insert('inventory_movements', movement);
+          await _enqueueSyncChange(
+            txn,
+            'inventory_movement',
+            movement['sync_id'].toString(),
+            'create',
+            movement,
+            localId: movementLocalId,
+          );
+        }
         await _enqueueSyncChange(txn, 'product',
-            row.first['sync_id'].toString(), 'update', row.first,
+            productSyncId, 'update', row.first,
             localId: id);
       }
       return updated;
@@ -1218,7 +1365,10 @@ class DatabaseService {
         final stockUpdated = await txn.rawUpdate(
           '''
           UPDATE products
-          SET stock_quantity = stock_quantity - ?
+          SET stock_quantity = stock_quantity - ?,
+              updated_at = ?,
+              sync_status = ?,
+              version = version + 1
           WHERE id = ?
             AND company_id = ?
             AND store_id = ?
@@ -1226,8 +1376,16 @@ class DatabaseService {
             ${allowNegative ? '' : 'AND stock_quantity + 0.000001 >= ?'}
           ''',
           allowNegative
-             ? [quantity, productId, _companyId, _storeId]
-             : [quantity, productId, _companyId, _storeId, quantity],
+                ? [quantity, now, _pendingSync, productId, _companyId, _storeId]
+                : [
+                    quantity,
+                    now,
+                    _pendingSync,
+                    productId,
+                    _companyId,
+                    _storeId,
+                    quantity,
+                  ],
         );
         if (stockUpdated != 1) {
           throw InsufficientStockException(
@@ -1381,7 +1539,10 @@ class DatabaseService {
         await txn.rawUpdate(
           '''
           UPDATE products
-          SET stock_quantity = stock_quantity + ?, sync_status = ?, updated_at = ?
+          SET stock_quantity = stock_quantity + ?,
+              sync_status = ?,
+              updated_at = ?,
+              version = version + 1
           WHERE id = ? AND company_id = ? AND store_id = ? AND deleted_at IS NULL
           ''',
           [
@@ -1419,13 +1580,15 @@ class DatabaseService {
           'sync_status': _pendingSync,
           'version': 1,
         };
-        await txn.insert('inventory_movements', movement);
+        final movementLocalId =
+            await txn.insert('inventory_movements', movement);
         await _enqueueSyncChange(
           txn,
           'inventory_movement',
           movement['sync_id'].toString(),
           'create',
           movement,
+          localId: movementLocalId,
         );
       }
 
@@ -1669,16 +1832,40 @@ class DatabaseService {
 
   Future<int> markSyncQueueItemSynced(String queueId) async {
     final db = await database;
-    final queueRows = await db.query(
-      'sync_queue',
-      columns: ['entity_type', 'entity_id', 'local_id', 'operation'],
-      where: 'id = ?',
-      whereArgs: [queueId],
-      limit: 1,
-    );
-    if (queueRows.isNotEmpty) {
+    return db.transaction((txn) async {
+      final queueRows = await txn.query(
+        'sync_queue',
+        columns: ['company_id', 'entity_type', 'entity_id'],
+        where: 'id = ?',
+        whereArgs: [queueId],
+        limit: 1,
+      );
+      if (queueRows.isEmpty) return 0;
+
       final queue = queueRows.first;
-      final tableByType = <String, String>{
+      final companyId = queue['company_id'].toString();
+      final entityType = queue['entity_type'].toString();
+      final entityId = queue['entity_id'].toString();
+      final now = DateTime.now().toIso8601String();
+      final queueUpdated = await txn.update(
+        'sync_queue',
+        {'status': _synced, 'updated_at': now},
+        where: 'id = ?',
+        whereArgs: [queueId],
+      );
+      if (queueUpdated == 0) return 0;
+
+      final remainingEntityChanges = await txn.query(
+        'sync_queue',
+        columns: ['id'],
+        where:
+            'company_id = ? AND entity_type = ? AND entity_id = ? AND status IN (?, ?)',
+        whereArgs: [companyId, entityType, entityId, _pendingSync, 'failed'],
+        limit: 1,
+      );
+      if (remainingEntityChanges.isNotEmpty) return queueUpdated;
+
+      const tableByType = <String, String>{
         'product': 'products',
         'customer': 'customers',
         'sale': 'sales',
@@ -1691,34 +1878,104 @@ class DatabaseService {
         'register': 'registers',
         'app_user': 'app_users',
       };
-      final table = tableByType[queue['entity_type']?.toString()];
-      if (table != null) {
-        if (table == 'companies' ||
-            table == 'stores' ||
-            table == 'registers' ||
-            table == 'app_users') {
-          await db.update(
-            table,
-            {'sync_status': _synced, 'updated_at': DateTime.now().toIso8601String()},
-            where: 'id = ?',
-            whereArgs: [queue['entity_id']],
-          );
-        } else {
-          await db.update(
+      final table = tableByType[entityType];
+      if (table == null) return queueUpdated;
+
+      if (entityType == 'product') {
+        if (!await _hasPendingProductChanges(txn, companyId, entityId)) {
+          await txn.update(
             table,
             {'sync_status': _synced},
             where: 'sync_id = ?',
-            whereArgs: [queue['entity_id']],
+            whereArgs: [entityId],
           );
         }
+      } else if (entityType == 'inventory_movement') {
+        await txn.update(
+          table,
+          {'sync_status': _synced},
+          where: 'sync_id = ?',
+          whereArgs: [entityId],
+        );
+        final movementRows = await txn.query(
+          'inventory_movements',
+          columns: ['product_sync_id'],
+          where: 'sync_id = ? AND company_id = ?',
+          whereArgs: [entityId, companyId],
+          limit: 1,
+        );
+        final productSyncId = movementRows.isEmpty
+            ? null
+            : movementRows.first['product_sync_id']?.toString();
+        if (productSyncId != null &&
+            productSyncId.isNotEmpty &&
+            !await _hasPendingProductChanges(
+                txn, companyId, productSyncId)) {
+          await txn.update(
+            'products',
+            {'sync_status': _synced},
+            where: 'sync_id = ? AND company_id = ?',
+            whereArgs: [productSyncId, companyId],
+          );
+        }
+      } else if (entityType == 'company' ||
+          entityType == 'store' ||
+          entityType == 'register' ||
+          entityType == 'app_user') {
+        await txn.update(
+          table,
+          {'sync_status': _synced, 'updated_at': now},
+          where: 'id = ?',
+          whereArgs: [entityId],
+        );
+      } else {
+        await txn.update(
+          table,
+          {'sync_status': _synced},
+          where: 'sync_id = ?',
+          whereArgs: [entityId],
+        );
       }
-    }
-    return await db.update(
+
+      return queueUpdated;
+    });
+  }
+
+  Future<bool> _hasPendingProductChanges(
+    DatabaseExecutor db,
+    String companyId,
+    String productSyncId,
+  ) async {
+    final pendingProductChanges = await db.query(
       'sync_queue',
-      {'status': _synced, 'updated_at': DateTime.now().toIso8601String()},
-      where: 'id = ?',
-      whereArgs: [queueId],
+      columns: ['id'],
+      where:
+          'company_id = ? AND entity_type = ? AND entity_id = ? AND status IN (?, ?)',
+      whereArgs: [
+        companyId,
+        'product',
+        productSyncId,
+        _pendingSync,
+        'failed',
+      ],
+      limit: 1,
     );
+    if (pendingProductChanges.isNotEmpty) return true;
+
+    final pendingMovementChanges = await db.rawQuery(
+      '''
+      SELECT 1
+      FROM sync_queue q
+      INNER JOIN inventory_movements m ON m.sync_id = q.entity_id
+      WHERE q.company_id = ?
+        AND q.entity_type = 'inventory_movement'
+        AND q.status IN (?, ?)
+        AND m.product_sync_id = ?
+      LIMIT 1
+      ''',
+      [companyId, _pendingSync, 'failed', productSyncId],
+    );
+    return pendingMovementChanges.isNotEmpty;
   }
 
   Future<int> markSyncQueueItemFailed(String queueId, String error) async {
@@ -1758,6 +2015,7 @@ class DatabaseService {
         row
           ..remove('id')
           ..remove('sync_meta')
+          ..remove('stock_applied')
           ..['sync_id'] = syncId
           ..['company_id'] = _companyId
           ..['sync_status'] = _synced;
@@ -1773,13 +2031,12 @@ class DatabaseService {
           await txn.insert(table, row);
         } else {
           final local = existing.first;
-          final localVersion =
-              (local['version'] as num?)?.toInt() ?? 1;
-          final remoteVersion =
-              (row['version'] as num?)?.toInt() ?? 1;
+          final localVersion = (local['version'] as num?)?.toInt() ?? 1;
+          final remoteVersion = (row['version'] as num?)?.toInt() ?? 1;
           final localPending = local['sync_status'] == _pendingSync ||
               local['sync_status'] == 'failed';
-          if (!localPending || remoteVersion > localVersion) {
+          if (!localPending ||
+              (table != 'products' && remoteVersion > localVersion)) {
             await txn.update(
               table,
               row,

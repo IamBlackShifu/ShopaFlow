@@ -9,9 +9,13 @@ import {
 import {
   doc,
   collection,
+  deleteDoc,
   getDoc,
   getDocs,
+  runTransaction,
+  serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
@@ -136,6 +140,123 @@ try {
     ]);
     const db = testEnv.authenticatedContext('manager-a').firestore();
     await assertSucceeds(getDoc(doc(db, 'companies', companyId, 'users', 'cashier-a')));
+  });
+
+  await run('managers can create but cannot edit or delete stock audit entries', async () => {
+    await seedCompany([
+      { uid: 'manager-a', role: 'manager' },
+      { uid: 'cashier-a', role: 'cashier' },
+    ]);
+    const managerDb = testEnv.authenticatedContext('manager-a').firestore();
+    const auditRef = doc(managerDb, 'companies', companyId, 'inventory_audit_logs', 'audit-1');
+    await assertSucceeds(setDoc(auditRef, {
+      id: 'audit-1',
+      company_id: companyId,
+      store_id: storeId,
+      product_id: 'product-a',
+      product_sync_id: 'product-sync-a',
+      product_name: 'Product A',
+      action: 'adjustment',
+      quantity_before: 5,
+      quantity_after: 3,
+      quantity_delta: -2,
+      reason: 'Stock edited from 5 to 3',
+      actor_id: 'manager-a',
+      actor_email: 'manager-a@example.test',
+      source: 'admin-dashboard',
+      created_at: Timestamp.fromDate(new Date('2026-12-08T10:00:00.000Z')),
+    }));
+    await assertSucceeds(getDoc(auditRef));
+    await assertFails(updateDoc(auditRef, { reason: 'Changed later' }));
+    await assertFails(deleteDoc(auditRef));
+
+    const cashierDb = testEnv.authenticatedContext('cashier-a').firestore();
+    await assertFails(getDoc(doc(cashierDb, 'companies', companyId, 'inventory_audit_logs', 'audit-1')));
+    await assertFails(setDoc(doc(cashierDb, 'companies', companyId, 'inventory_audit_logs', 'audit-2'), {
+      id: 'audit-2',
+      company_id: companyId,
+      store_id: storeId,
+      product_id: 'product-a',
+      product_sync_id: 'product-sync-a',
+      product_name: 'Product A',
+      action: 'adjustment',
+      quantity_before: 5,
+      quantity_after: 3,
+      quantity_delta: -2,
+      reason: 'Stock edited from 5 to 3',
+      actor_id: 'cashier-a',
+      actor_email: 'cashier-a@example.test',
+      source: 'admin-dashboard',
+      created_at: '2026-12-08T10:00:00.000Z',
+    }));
+  });
+
+  await run('cashiers can apply stock only with its matching inventory movement', async () => {
+    await seedCompany([{ uid: 'cashier-a', role: 'cashier' }]);
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      await setDoc(doc(context.firestore(), 'companies', companyId, 'products', 'product-a'), {
+        id: 'product-a',
+        sync_id: 'product-a',
+        company_id: companyId,
+        store_id: storeId,
+        stock_quantity: 5,
+        version: 1,
+        sync_status: 'synced',
+      });
+    });
+
+    const db = testEnv.authenticatedContext('cashier-a').firestore();
+    const productRef = doc(db, 'companies', companyId, 'products', 'product-a');
+    const movementRef = doc(db, 'companies', companyId, 'inventory_movements', 'movement-a');
+    await assertFails(updateDoc(productRef, { stock_quantity: 100 }));
+
+    await assertSucceeds(runTransaction(db, async (transaction) => {
+      const product = await transaction.get(productRef);
+      const movement = await transaction.get(movementRef);
+      if (!product.exists() || movement.exists()) {
+        throw new Error('Unexpected stock sync test fixture.');
+      }
+      transaction.update(productRef, {
+        stock_quantity: 3,
+        updated_at: serverTimestamp(),
+        sync_status: 'synced',
+        version: 2,
+        sync_meta: { stock_movement_id: 'movement-a' },
+      });
+      transaction.set(movementRef, {
+        id: 'movement-a',
+        company_id: companyId,
+        store_id: storeId,
+        product_sync_id: 'product-a',
+        movement_type: 'sale',
+        quantity_delta: -2,
+        created_at: Timestamp.fromDate(new Date('2026-12-08T10:00:00.000Z')),
+        created_by: 'cashier-a',
+        stock_applied: true,
+      });
+    }));
+    const updatedProduct = await getDoc(productRef);
+    if (updatedProduct.data()?.stock_quantity !== 3) {
+      throw new Error('The paired movement did not update online stock.');
+    }
+    await assertFails(runTransaction(db, async (transaction) => {
+      const product = await transaction.get(productRef);
+      const movement = await transaction.get(movementRef);
+      if (!product.exists() || !movement.exists()) {
+        throw new Error('Expected the applied movement to exist.');
+      }
+      transaction.update(productRef, {
+        stock_quantity: 1,
+        updated_at: serverTimestamp(),
+        sync_status: 'synced',
+        version: 3,
+        sync_meta: { stock_movement_id: 'movement-a' },
+      });
+      transaction.update(movementRef, {
+        stock_applied: true,
+        sync_meta: { stock_movement_id: 'movement-a' },
+      });
+    }));
   });
 
   await run('role mirrors must change atomically', async () => {

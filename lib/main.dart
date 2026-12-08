@@ -4195,7 +4195,12 @@ class _AddProductDialogState extends State<AddProductDialog> {
                             keyboardType: const TextInputType.numberWithOptions(
                                 decimal: true),
                             decoration: InputDecoration(
-                                labelText: isButchery ? 'Stock (kg)' : 'Stock'),
+                                labelText: widget.product == null
+                                    ? (isButchery ? 'Opening stock (kg)' : 'Opening stock')
+                                    : (isButchery ? 'Stock on hand (kg)' : 'Stock on hand'),
+                                helperText: widget.product == null
+                                    ? null
+                                    : 'Use Receive stock to record deliveries.'),
                             validator: (v) => double.tryParse(v ?? '') == null
                                 ? 'Number'
                                 : null)),
@@ -4266,6 +4271,108 @@ class _AddProductDialogState extends State<AddProductDialog> {
               child: const Text('Cancel')),
           ElevatedButton(onPressed: _submit, child: const Text('Save'))
         ]);
+  }
+}
+
+class RestockProductDialog extends StatefulWidget {
+  final String productName;
+  final double currentStock;
+  final bool isWeight;
+
+  const RestockProductDialog({
+    super.key,
+    required this.productName,
+    required this.currentStock,
+    required this.isWeight,
+  });
+
+  @override
+  State<RestockProductDialog> createState() => _RestockProductDialogState();
+}
+
+class _RestockProductDialogState extends State<RestockProductDialog> {
+  final _form = GlobalKey<FormState>();
+  final _quantity = TextEditingController();
+  final _reason = TextEditingController();
+
+  @override
+  void dispose() {
+    _quantity.dispose();
+    _reason.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    if (!_form.currentState!.validate()) return;
+    Navigator.pop(context, {
+      'quantity': double.parse(_quantity.text),
+      'reason': _reason.text.trim(),
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final unit = widget.isWeight ? 'kg' : 'units';
+    return AlertDialog(
+      title: const Text('Receive stock'),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 400),
+        child: Form(
+          key: _form,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  '${widget.productName} • Current stock: '
+                  '${formatQuantityDisplay(widget.currentStock, isWeight: widget.isWeight)}',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _quantity,
+                autofocus: true,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                decoration: InputDecoration(
+                  labelText: 'Quantity received ($unit)',
+                  hintText: 'Enter the amount added to existing stock',
+                ),
+                validator: (value) {
+                  final quantity = double.tryParse(value ?? '');
+                  if (quantity == null ||
+                      !quantity.isFinite ||
+                      quantity <= 0) {
+                    return 'Enter a quantity greater than zero.';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 8),
+              TextFormField(
+                controller: _reason,
+                decoration: const InputDecoration(
+                  labelText: 'Supplier or note (optional)',
+                ),
+                maxLength: 120,
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton.icon(
+          onPressed: _submit,
+          icon: const Icon(Icons.add_box_outlined),
+          label: const Text('Receive stock'),
+        ),
+      ],
+    );
   }
 }
 
@@ -4618,6 +4725,50 @@ class _ProductsScreenState extends State<ProductsScreen> {
         if (mounted)
           ScaffoldMessenger.of(context)
               .showSnackBar(SnackBar(content: Text('Error: $e')));
+      }
+    }
+  }
+
+  Future<void> _restockProduct(Map<String, dynamic> product) async {
+    if (!context.read<AuthSessionModel>().canManageInventory) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('You do not have permission to manage inventory.')));
+      return;
+    }
+
+    final isWeight = context.read<BusinessModeModel>().isButchery;
+    final currentStock = asDouble(product['stock_quantity'] ?? 0);
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (_) => RestockProductDialog(
+        productName: product['name']?.toString() ?? 'Product',
+        currentStock: currentStock,
+        isWeight: isWeight,
+      ),
+    );
+    if (result == null) return;
+
+    try {
+      final quantity = result['quantity'] as double;
+      final newStock = await _db.restockProduct(
+        product['id'],
+        quantity,
+        reason: result['reason'] as String,
+      );
+      await _loadProducts();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(
+            'Received ${formatQuantityDisplay(quantity, isWeight: isWeight)}. '
+            'New stock: ${formatQuantityDisplay(newStock, isWeight: isWeight)}.',
+          ),
+        ));
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Unable to receive stock: $error')),
+        );
       }
     }
   }
@@ -4993,6 +5144,10 @@ class _ProductsScreenState extends State<ProductsScreen> {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis),
                               trailing: Wrap(spacing: 8, children: [
+                                IconButton(
+                                    tooltip: 'Receive stock',
+                                    onPressed: () => _restockProduct(p),
+                                    icon: const Icon(Icons.add_box_outlined)),
                                 IconButton(
                                     onPressed: () => _addOrEdit(p),
                                     icon: const Icon(Icons.edit)),

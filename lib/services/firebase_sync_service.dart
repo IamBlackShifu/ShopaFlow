@@ -198,13 +198,13 @@ class FirebaseSyncService {
         as Map<String, dynamic>;
     final entityType = queueItem['entity_type']?.toString() ?? '';
     final entityId = queueItem['entity_id']?.toString() ?? '';
+    final operation = queueItem['operation']?.toString() ?? '';
     final companyId =
         queueItem['company_id']?.toString() ?? DatabaseService.defaultCompanyId;
 
     if (entityType.isEmpty || entityId.isEmpty) {
       throw StateError('Sync queue item is missing entity metadata.');
     }
-
     final docData = {
       ...payload,
       'sync_meta': {
@@ -213,6 +213,16 @@ class FirebaseSyncService {
         'synced_at': FieldValue.serverTimestamp(),
       },
     };
+
+    if (entityType == 'inventory_movement') {
+      await _applyInventoryMovement(
+        firestore,
+        companyId,
+        entityId,
+        docData,
+      );
+      return;
+    }
 
     if (entityType == 'company') {
       await firestore
@@ -255,12 +265,123 @@ class FirebaseSyncService {
       return;
     }
 
+    if (entityType == 'product' && operation != 'create') {
+      final productRef = firestore
+          .collection('companies')
+          .doc(companyId)
+          .collection('products')
+          .doc(entityId);
+      await firestore.runTransaction((transaction) async {
+        final productSnapshot = await transaction.get(productRef);
+        if (!productSnapshot.exists) {
+          throw StateError(
+            'Cannot sync product update: product $entityId does not exist online.',
+          );
+        }
+        final currentVersion =
+            (productSnapshot.data()?['version'] as num?)?.toInt() ?? 1;
+        final updateData = Map<String, dynamic>.from(docData)
+          ..remove('stock_quantity')
+          ..remove('version')
+          ..['version'] = currentVersion + 1
+          ..['sync_status'] = 'synced';
+        transaction.update(productRef, updateData);
+      });
+      return;
+    }
+
     await firestore
         .collection('companies')
         .doc(companyId)
         .collection(collectionName)
         .doc(entityId)
         .set(docData, SetOptions(merge: true));
+  }
+
+  Future<void> _applyInventoryMovement(
+    FirebaseFirestore firestore,
+    String companyId,
+    String movementId,
+    Map<String, dynamic> movementData,
+  ) async {
+    final productSyncId =
+        movementData['product_sync_id']?.toString().trim() ?? '';
+    final quantityDelta = (movementData['quantity_delta'] as num?)?.toDouble();
+    if (productSyncId.isEmpty ||
+        quantityDelta == null ||
+        !quantityDelta.isFinite ||
+        quantityDelta == 0) {
+      throw StateError(
+        'Inventory movement $movementId is missing a valid product or quantity delta.',
+      );
+    }
+
+    final companyRef = firestore.collection('companies').doc(companyId);
+    final movementRef =
+        companyRef.collection('inventory_movements').doc(movementId);
+    final productRef = companyRef.collection('products').doc(productSyncId);
+
+    await firestore.runTransaction((transaction) async {
+      final movementSnapshot = await transaction.get(movementRef);
+      if (movementSnapshot.exists &&
+          movementSnapshot.data()?['stock_applied'] == true) {
+        return;
+      }
+
+      final productSnapshot = await transaction.get(productRef);
+      if (!productSnapshot.exists) {
+        throw StateError(
+          'Inventory movement $movementId references missing product $productSyncId.',
+        );
+      }
+
+      final currentProduct = productSnapshot.data()!;
+      final currentStock =
+          (currentProduct['stock_quantity'] as num?)?.toDouble();
+      if (currentStock == null || !currentStock.isFinite) {
+        throw StateError(
+          'Product $productSyncId has an invalid online stock quantity.',
+        );
+      }
+
+      if (movementSnapshot.exists) {
+        final existingMovement = movementSnapshot.data()!;
+        final existingDelta =
+            (existingMovement['quantity_delta'] as num?)?.toDouble();
+        if (existingMovement['company_id'] != companyId ||
+            existingMovement['product_sync_id'] != productSyncId ||
+            existingDelta == null ||
+            (existingDelta - quantityDelta).abs() > 0.000001) {
+          throw StateError(
+            'Inventory movement $movementId conflicts with its existing online record.',
+          );
+        }
+      }
+
+      final version = (currentProduct['version'] as num?)?.toInt() ?? 1;
+      transaction.update(productRef, {
+        'stock_quantity': currentStock + quantityDelta,
+        'updated_at': FieldValue.serverTimestamp(),
+        'sync_status': 'synced',
+        'version': version + 1,
+        'sync_meta': {
+          'stock_movement_id': movementId,
+          'synced_at': FieldValue.serverTimestamp(),
+        },
+      });
+
+      if (movementSnapshot.exists) {
+        transaction.update(movementRef, {
+          'stock_applied': true,
+          'sync_meta': movementData['sync_meta'],
+        });
+      } else {
+        transaction.set(movementRef, {
+          ...movementData,
+          'stock_applied': true,
+        });
+      }
+    });
   }
 
   String _collectionNameFor(String entityType) {

@@ -49,6 +49,12 @@ A company's stores share one dashboard. Inventory rows are scoped by `store_id`;
 
 Platform administrators can archive a selected tenant from Shop access. Archiving pauses the tenant and preserves its Firestore records and Authentication accounts; restoring leaves it paused until an administrator activates it. This is reversible cleanup, not permanent deletion. Because the POS is offline-first, an already signed-in device may continue operating from cached state until it reconnects and refreshes.
 
+## Stock flow report
+
+The Stock flow page reports daily opening/closing balances and recorded product increases/decreases from the company's `inventory_movements` collection. It uses the product's latest stored stock quantity as a balance anchor and rolls recorded movements forward or backward to the selected day. The page also includes a **Stock audit trail** section with the time, actor, before/after quantities, delta, and reason for dashboard stock changes.
+
+Dashboard stock edits, restocks, opening stock, and CSV stock changes write inventory movements and append-only `inventory_audit_logs` records. Audit records are visible to inventory managers and cannot be changed or deleted through Firestore rules. Audit history starts when this feature is deployed; prior stock edits cannot be reconstructed. The mobile app's **Receive stock** action increments inventory and writes a synced `restock` movement in the same local transaction. Sales and cancelled-sale returns are also recorded, but mobile movements only appear in the dashboard after they sync. Older unrecorded history and stock edits from outside the dashboard/mobile workflows may make historical balances incomplete.
+
 ## Build and deploy
 
 From the repository root:

@@ -76,6 +76,62 @@ service cloud.firestore {
         && member.role == membership.role;
     }
     function validScopedCreate(companyId) { return request.resource.data.company_id == companyId; }
+    function canApplyStockMovement(companyId, movementData) {
+      return (movementData.quantity_delta is number
+          && movementData.quantity_delta < 0
+          && canSell(companyId))
+        || (movementData.quantity_delta is number
+          && movementData.quantity_delta > 0
+          && canManageInventory(companyId));
+    }
+    function validStockMovementProductUpdate(companyId, productId) {
+      let movementId = request.resource.data.sync_meta.stock_movement_id;
+      let movementPath = /databases/$(database)/documents/companies/$(companyId)/inventory_movements/$(movementId);
+      return movementId is string
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'stock_quantity',
+          'updated_at',
+          'sync_status',
+          'version',
+          'sync_meta'
+        ])
+        && request.resource.data.company_id == resource.data.company_id
+        && request.resource.data.store_id == resource.data.store_id
+        && request.resource.data.stock_quantity is number
+        && resource.data.stock_quantity is number
+        && request.resource.data.updated_at is timestamp
+        && request.resource.data.sync_status == 'synced'
+        && existsAfter(movementPath)
+        && (!exists(movementPath)
+          || get(movementPath).data.stock_applied != true)
+        && getAfter(movementPath).data.stock_applied == true
+        && getAfter(movementPath).data.company_id == companyId
+        && getAfter(movementPath).data.store_id == resource.data.store_id
+        && getAfter(movementPath).data.product_sync_id == productId
+        && getAfter(movementPath).data.quantity_delta is number
+        && request.resource.data.stock_quantity
+          == resource.data.stock_quantity + getAfter(movementPath).data.quantity_delta
+        && canApplyStockMovement(companyId, getAfter(movementPath).data);
+    }
+    function validInventoryMovementAppliedUpdate(companyId, movementId) {
+      let productId = resource.data.product_sync_id;
+      let productPath = /databases/$(database)/documents/companies/$(companyId)/products/$(productId);
+      return productId is string
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'stock_applied',
+          'sync_meta'
+        ])
+        && resource.data.stock_applied != true
+        && request.resource.data.stock_applied == true
+        && request.resource.data.company_id == companyId
+        && request.resource.data.product_sync_id == productId
+        && request.resource.data.quantity_delta == resource.data.quantity_delta
+        && existsAfter(productPath)
+        && getAfter(productPath).data.sync_meta.stock_movement_id == movementId
+        && getAfter(productPath).data.stock_quantity
+          == get(productPath).data.stock_quantity + resource.data.quantity_delta
+        && canApplyStockMovement(companyId, resource.data);
+    }
 
     match /platform_admins/{adminId} {
       allow read: if signedIn() && (adminId == request.auth.uid || isSuperAdmin());
@@ -186,7 +242,9 @@ service cloud.firestore {
         allow read: if isCompanyUser(companyId);
         allow create: if canManageInventory(companyId) && validScopedCreate(companyId);
         allow update: if canManageInventory(companyId)
-          && request.resource.data.company_id == resource.data.company_id;
+          && request.resource.data.company_id == resource.data.company_id
+          || canSell(companyId)
+          && validStockMovementProductUpdate(companyId, productId);
         allow delete: if canManageInventory(companyId);
       }
       match /categories/{categoryId} {
@@ -250,8 +308,68 @@ service cloud.firestore {
         allow read: if isCompanyUser(companyId);
         allow create: if canSell(companyId) && validScopedCreate(companyId);
         allow update: if companyIsActive(companyId) && isOwnerOrAdmin(companyId)
-          && request.resource.data.company_id == resource.data.company_id;
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['stock_applied'])
+          && request.resource.data.company_id == resource.data.company_id
+          || companyIsActive(companyId)
+          && canApplyStockMovement(companyId, resource.data)
+          && validInventoryMovementAppliedUpdate(companyId, movementId);
         allow delete: if companyIsActive(companyId) && isOwnerOrAdmin(companyId);
+      }
+      match /inventory_audit_logs/{auditId} {
+        allow read: if canManageInventory(companyId);
+        allow create: if canManageInventory(companyId)
+          && request.resource.data.keys().hasAll([
+            'id',
+            'company_id',
+            'store_id',
+            'product_id',
+            'product_sync_id',
+            'product_name',
+            'action',
+            'quantity_before',
+            'quantity_after',
+            'quantity_delta',
+            'reason',
+            'actor_id',
+            'actor_email',
+            'source',
+            'created_at'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'id',
+            'company_id',
+            'store_id',
+            'product_id',
+            'product_sync_id',
+            'product_name',
+            'action',
+            'quantity_before',
+            'quantity_after',
+            'quantity_delta',
+            'reason',
+            'actor_id',
+            'actor_email',
+            'source',
+            'created_at'
+          ])
+          && request.resource.data.id == auditId
+          && request.resource.data.company_id == companyId
+          && request.resource.data.store_id is string
+          && request.resource.data.product_id is string
+          && request.resource.data.product_sync_id is string
+          && request.resource.data.product_name is string
+          && request.resource.data.action in ['adjustment', 'restock', 'csv_import', 'opening_stock']
+          && request.resource.data.quantity_before is number
+          && request.resource.data.quantity_after is number
+          && request.resource.data.quantity_delta is number
+          && request.resource.data.quantity_delta
+            == request.resource.data.quantity_after - request.resource.data.quantity_before
+          && request.resource.data.reason is string
+          && request.resource.data.actor_id == request.auth.uid
+          && request.resource.data.actor_email is string
+          && request.resource.data.source == 'admin-dashboard'
+          && request.resource.data.created_at is timestamp;
+        allow update, delete: if false;
       }
       match /sale_actions/{actionId} {
         allow read: if isCompanyUser(companyId);

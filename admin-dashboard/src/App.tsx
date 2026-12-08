@@ -21,6 +21,8 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
+  serverTimestamp,
   setDoc,
   updateDoc,
   writeBatch,
@@ -48,6 +50,8 @@ import {
   Upload,
   Pencil,
   Trash2,
+  ArrowLeftRight,
+  PackagePlus,
 } from 'lucide-react';
 import { auth, db, firebaseConfig } from './firebase';
 import { DocumentsPage, type CommercialDocument } from './DocumentsPage';
@@ -55,7 +59,7 @@ import { friendlyError } from './errors';
 import './styles.css';
 
 type Role = 'owner' | 'admin' | 'manager' | 'cashier';
-type Tab = 'overview' | 'sales' | 'documents' | 'stores' | 'inventory' | 'team';
+type Tab = 'overview' | 'sales' | 'stock-flow' | 'documents' | 'stores' | 'inventory' | 'team';
 
 type Membership = {
   companyId: string;
@@ -108,8 +112,40 @@ type ProductRow = {
   barcode?: string;
   sku?: string;
   version?: number;
-  created_at?: string;
+  created_at?: FirestoreDate;
+  updated_at?: FirestoreDate;
   deleted_at?: string | null;
+};
+type InventoryMovementRow = {
+  id: string;
+  company_id?: string;
+  store_id?: string;
+  product_id?: string | number;
+  product_sync_id?: string;
+  movement_type?: string;
+  quantity_delta?: number;
+  quantity_before?: number;
+  quantity_after?: number;
+  reason?: string;
+  created_at?: FirestoreDate;
+  created_by?: string;
+};
+type InventoryAuditAction = 'adjustment' | 'restock' | 'csv_import' | 'opening_stock';
+type InventoryAuditRow = {
+  id: string;
+  company_id?: string;
+  store_id?: string;
+  product_id?: string;
+  product_sync_id?: string;
+  product_name?: string;
+  action?: InventoryAuditAction;
+  quantity_before?: number;
+  quantity_after?: number;
+  quantity_delta?: number;
+  reason?: string;
+  actor_id?: string;
+  actor_email?: string;
+  created_at?: FirestoreDate;
 };
 type SaleRow = {
   id: string;
@@ -448,6 +484,7 @@ function AdminApp({ user }: { user: User }) {
   const nav = [
     ['overview', BarChart3, 'Overview'],
     ['sales', ReceiptText, 'Sales'],
+    ['stock-flow', ArrowLeftRight, 'Stock flow'],
     ['documents', Files, 'Invoices & quotes'],
     ['stores', Store, 'Stores'],
     ['inventory', Boxes, 'Inventory'],
@@ -485,9 +522,10 @@ function AdminApp({ user }: { user: User }) {
         {dataError && <div className="banner error"><AlertTriangle size={16} />{dataError}</div>}
         {tab === 'overview' && <Overview stores={stores} products={products} lowStock={lowStock} team={team} inventoryValue={inventoryValue} />}
         {tab === 'sales' && <SalesPage stores={stores} products={products} sales={sales} saleItems={saleItems} />}
+        {tab === 'stock-flow' && <StockFlowPage companyId={membership.companyId} stores={stores} products={products} />}
         {tab === 'documents' && <DocumentsPage companyId={membership.companyId} companyName={membership.companyName} userId={user.uid} canManageSettings={canManageCompany(membership.role)} stores={stores} products={products} documents={documents} onChanged={() => loadWorkspace()} />}
         {tab === 'stores' && <Stores companyId={membership.companyId} stores={stores} canEdit={canManageCompany(membership.role)} onChanged={() => loadWorkspace()} />}
-        {tab === 'inventory' && <Inventory companyId={membership.companyId} stores={stores} products={products} categories={categories} canEdit={canManageInventory(membership.role)} queryText={queryText} onQuery={setQueryText} onChanged={() => loadWorkspace()} />}
+        {tab === 'inventory' && <Inventory companyId={membership.companyId} userId={user.uid} userEmail={user.email || ''} stores={stores} products={products} categories={categories} canEdit={canManageInventory(membership.role)} queryText={queryText} onQuery={setQueryText} onChanged={() => loadWorkspace()} />}
         {tab === 'team' && <Team companyId={membership.companyId} companyName={membership.companyName} actorRole={membership.role} stores={stores} team={team} canEdit={canManageCompany(membership.role)} onChanged={() => loadWorkspace()} />}
       </main>
     </div>
@@ -857,6 +895,99 @@ function todayIsoDate() {
   return new Date().toISOString().slice(0, 10);
 }
 
+function localDateKey(date: Date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function parseFirestoreDate(value?: FirestoreDate) {
+  if (!value) return null;
+  const parsed = value instanceof Date
+    ? value
+    : typeof value === 'string'
+      ? new Date(value)
+      : value.toDate();
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function formatQuantity(value: number) {
+  return value.toFixed(3).replace(/\.?0+$/, '');
+}
+
+function createStockChangeRecords({
+  companyId,
+  productId,
+  productSyncId,
+  localProductId,
+  productName,
+  storeId,
+  actorId,
+  actorEmail,
+  action,
+  reason,
+  quantityBefore,
+  quantityAfter,
+  createdAt,
+}: {
+  companyId: string;
+  productId: string;
+  productSyncId: string;
+  localProductId: string | number;
+  productName: string;
+  storeId: string;
+  actorId: string;
+  actorEmail: string;
+  action: InventoryAuditAction;
+  reason: string;
+  quantityBefore: number;
+  quantityAfter: number;
+  createdAt: string;
+}) {
+  const movementId = `mov_${crypto.randomUUID()}`;
+  const auditId = `audit_${crypto.randomUUID()}`;
+  const quantityDelta = quantityAfter - quantityBefore;
+  return {
+    movementId,
+    auditId,
+    movement: {
+      id: movementId,
+      sync_id: movementId,
+      company_id: companyId,
+      store_id: storeId,
+      product_id: localProductId,
+      product_sync_id: productSyncId,
+      movement_type: action,
+      quantity_delta: quantityDelta,
+      quantity_before: quantityBefore,
+      quantity_after: quantityAfter,
+      reason,
+      created_at: createdAt,
+      created_by: actorId,
+      sync_status: 'pending',
+      version: 1,
+    },
+    audit: {
+      id: auditId,
+      company_id: companyId,
+      store_id: storeId,
+      product_id: productId,
+      product_sync_id: productSyncId,
+      product_name: productName,
+      action,
+      quantity_before: quantityBefore,
+      quantity_after: quantityAfter,
+      quantity_delta: quantityDelta,
+      reason,
+      actor_id: actorId,
+      actor_email: actorEmail,
+      source: 'admin-dashboard',
+      created_at: serverTimestamp(),
+    },
+  };
+}
+
 function parseSaleDate(value?: string) {
   if (!value) return null;
   const parsed = new Date(value);
@@ -1031,6 +1162,245 @@ function SalesPage({ stores, products, sales, saleItems }: { stores: StoreRow[];
   );
 }
 
+function StockFlowPage({ companyId, stores, products }: { companyId: string; stores: StoreRow[]; products: ProductRow[] }) {
+  const [reportDate, setReportDate] = useState(() => localDateKey(new Date()));
+  const [storeId, setStoreId] = useState('all');
+  const [searchText, setSearchText] = useState('');
+  const [movements, setMovements] = useState<InventoryMovementRow[]>([]);
+  const [auditEntries, setAuditEntries] = useState<InventoryAuditRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  async function loadMovements() {
+    setLoading(true);
+    setError('');
+    try {
+      const [movementSnapshot, auditSnapshot] = await Promise.all([
+        getDocs(collection(db, 'companies', companyId, 'inventory_movements')),
+        getDocs(collection(db, 'companies', companyId, 'inventory_audit_logs')),
+      ]);
+      setMovements(movementSnapshot.docs.map((item) => ({ ...item.data(), id: item.id } as InventoryMovementRow)));
+      setAuditEntries(auditSnapshot.docs.map((item) => ({ ...item.data(), id: item.id } as InventoryAuditRow)));
+    } catch (loadError) {
+      setError(friendlyError(loadError, 'Unable to load stock movements. Please try again.'));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadMovements();
+  }, [companyId]);
+
+  const reportRows = useMemo(() => {
+    const reportStart = new Date(`${reportDate}T00:00:00`);
+    const reportEnd = new Date(reportStart);
+    reportEnd.setDate(reportEnd.getDate() + 1);
+    const reportStartTime = reportStart.getTime();
+    const reportEndTime = reportEnd.getTime();
+    const productsByAlias = new Map<string, ProductRow[]>();
+
+    for (const product of products) {
+      for (const alias of [product.sync_id, product.id, product.local_id].filter((value) => value !== undefined && value !== null).map(String)) {
+        const matches = productsByAlias.get(alias) || [];
+        matches.push(product);
+        productsByAlias.set(alias, matches);
+      }
+    }
+
+    const movementsByProduct = new Map<string, { at: number; delta: number }[]>();
+    for (const movement of movements) {
+      if (movement.company_id && movement.company_id !== companyId) continue;
+      if (storeId !== 'all' && movement.store_id !== storeId) continue;
+      const at = parseFirestoreDate(movement.created_at)?.getTime();
+      const delta = Number(movement.quantity_delta ?? 0);
+      if (at === undefined || !Number.isFinite(at) || !Number.isFinite(delta)) continue;
+
+      const aliases = [movement.product_sync_id, movement.product_id]
+        .filter((value) => value !== undefined && value !== null)
+        .map(String);
+      let product: ProductRow | undefined;
+      for (const alias of aliases) {
+        const matches = productsByAlias.get(alias) || [];
+        product = matches.find((item) => item.store_id === movement.store_id);
+        if (!product && matches.length === 1) product = matches[0];
+        if (product) break;
+      }
+      if (!product || (storeId !== 'all' && product.store_id !== storeId)) continue;
+      const entries = movementsByProduct.get(product.id) || [];
+      entries.push({ at, delta });
+      movementsByProduct.set(product.id, entries);
+    }
+
+    return products
+      .filter((product) => storeId === 'all' || product.store_id === storeId)
+      .filter((product) => {
+        const createdAt = parseFirestoreDate(product.created_at);
+        return !createdAt || localDateKey(createdAt) <= reportDate;
+      })
+      .map((product) => {
+        const productMovements = movementsByProduct.get(product.id) || [];
+        const dayMovements = productMovements.filter((item) => item.at >= reportStartTime && item.at < reportEndTime);
+        const increased = dayMovements.reduce((sum, item) => sum + Math.max(item.delta, 0), 0);
+        const decreased = dayMovements.reduce((sum, item) => sum + Math.max(-item.delta, 0), 0);
+        const anchor = parseFirestoreDate(product.updated_at) || parseFirestoreDate(product.created_at);
+        const stockAtAnchor = Number(product.stock_quantity ?? 0);
+        let opening: number | null = null;
+        let closing: number | null = null;
+        if (anchor && Number.isFinite(stockAtAnchor)) {
+          const anchorTime = anchor.getTime();
+          const stockAt = (at: number) => at <= anchorTime
+            ? stockAtAnchor - productMovements
+              .filter((item) => item.at >= at && item.at <= anchorTime)
+              .reduce((sum, item) => sum + item.delta, 0)
+            : stockAtAnchor + productMovements
+              .filter((item) => item.at > anchorTime && item.at < at)
+              .reduce((sum, item) => sum + item.delta, 0);
+          opening = stockAt(reportStartTime);
+          closing = stockAt(reportEndTime);
+        }
+        return {
+          id: product.id,
+          name: product.name || product.id,
+          storeName: stores.find((store) => store.id === product.store_id)?.name || product.store_id || '',
+          opening,
+          increased,
+          decreased,
+          closing,
+          net: increased - decreased,
+        };
+      })
+      .filter((item) => `${item.name} ${item.storeName}`.toLowerCase().includes(searchText.toLowerCase()))
+      .sort((a, b) => a.name.localeCompare(b.name) || a.storeName.localeCompare(b.storeName));
+  }, [companyId, movements, products, reportDate, searchText, storeId, stores]);
+
+  const totals = useMemo(() => reportRows.reduce((result, item) => ({
+    increased: result.increased + item.increased,
+    decreased: result.decreased + item.decreased,
+    net: result.net + item.net,
+  }), { increased: 0, decreased: 0, net: 0 }), [reportRows]);
+
+  const auditRows = useMemo(() => auditEntries
+    .filter((entry) => !entry.company_id || entry.company_id === companyId)
+    .filter((entry) => storeId === 'all' || entry.store_id === storeId)
+    .map((entry) => {
+      const changedAt = parseFirestoreDate(entry.created_at);
+      const storeName = stores.find((store) => store.id === entry.store_id)?.name || entry.store_id || '';
+      return { entry, changedAt, storeName };
+    })
+    .filter(({ entry, changedAt, storeName }) => {
+      if (!changedAt || localDateKey(changedAt) !== reportDate) return false;
+      const query = searchText.trim().toLowerCase();
+      if (!query) return true;
+      return `${entry.product_name || ''} ${storeName} ${entry.action || ''} ${entry.reason || ''} ${entry.actor_email || ''} ${entry.actor_id || ''}`
+        .toLowerCase()
+        .includes(query);
+    })
+    .sort((a, b) => (b.changedAt?.getTime() ?? 0) - (a.changedAt?.getTime() ?? 0))
+    .map(({ entry, changedAt, storeName }) => {
+      const actionLabels: Record<InventoryAuditAction, string> = {
+        adjustment: 'Manual adjustment',
+        restock: 'Restock',
+        csv_import: 'CSV import',
+        opening_stock: 'Opening stock',
+      };
+      const delta = Number(entry.quantity_delta ?? 0);
+      return [
+        changedAt?.toLocaleString() || 'Unknown',
+        entry.product_name || entry.product_id || 'Product',
+        storeName,
+        entry.action ? actionLabels[entry.action] : 'Stock change',
+        formatQuantity(Number(entry.quantity_before ?? 0)),
+        `${delta > 0 ? '+' : ''}${formatQuantity(delta)}`,
+        formatQuantity(Number(entry.quantity_after ?? 0)),
+        entry.reason || '',
+        entry.actor_email || entry.actor_id || 'Unknown user',
+      ];
+    }), [auditEntries, companyId, reportDate, searchText, storeId, stores]);
+
+  return (
+    <div className="page-stack">
+      <section>
+        <div className="section-head">
+          <div>
+            <h2>Stock flow</h2>
+            <p>Daily stock balances and recorded increases and decreases by product.</p>
+          </div>
+          <button className="secondary" type="button" onClick={loadMovements} disabled={loading}>
+            <RefreshCw size={16} /> {loading ? 'Loading...' : 'Refresh movements'}
+          </button>
+        </div>
+        <div className="stock-flow-notice">
+          Opening and closing are reconstructed from the latest product stock snapshot and recorded movements. Dashboard stock edits, restocks, and imports are recorded from this release onward; older unrecorded changes and mobile movements that have not synced may be missing.
+        </div>
+        <div className="filter-grid stock-flow-filters">
+          <label>Day<input type="date" value={reportDate} onChange={(event) => setReportDate(event.target.value)} /></label>
+          <label>
+            Store
+            <select value={storeId} onChange={(event) => setStoreId(event.target.value)}>
+              <option value="all">All stores</option>
+              {stores.map((store) => <option key={store.id} value={store.id}>{store.name || store.id}</option>)}
+            </select>
+          </label>
+          <label>Product search<input value={searchText} onChange={(event) => setSearchText(event.target.value)} placeholder="Product or store" /></label>
+        </div>
+        {error && <div className="banner error"><AlertTriangle size={16} />{error}</div>}
+      </section>
+
+      <section className="metrics-grid">
+        <Metric label="Increased" value={formatQuantity(totals.increased)} detail="Recorded stock additions" tone="ok" />
+        <Metric label="Decreased" value={formatQuantity(totals.decreased)} detail="Recorded stock reductions" tone={totals.decreased ? 'warn' : 'ok'} />
+        <Metric label="Net movement" value={formatQuantity(totals.net)} detail="Increase minus decrease" />
+        <Metric label="Products" value={reportRows.length} detail={`For ${reportDate}`} />
+      </section>
+
+      <section>
+        <div className="section-head">
+          <div>
+            <h2>Daily product balances</h2>
+            <p>Opening + increased − decreased = closing for recorded movement activity.</p>
+          </div>
+        </div>
+        {loading ? <div className="empty">Loading stock movement records...</div> : (
+          <DataTable
+            empty="No products found for this day and filter."
+            columns={['Product', 'Store', 'Opening', 'Increased', 'Decreased', 'Closing']}
+            rows={reportRows.map((item) => [
+              item.name,
+              item.storeName,
+              item.opening === null ? '—' : formatQuantity(item.opening),
+              formatQuantity(item.increased),
+              formatQuantity(item.decreased),
+              item.closing === null ? '—' : formatQuantity(item.closing),
+            ])}
+          />
+        )}
+      </section>
+
+      <section>
+        <div className="section-head">
+          <div>
+            <h2>Stock audit trail</h2>
+            <p>Admin stock changes with the previous quantity, new quantity, reason, and user.</p>
+          </div>
+        </div>
+        <div className="stock-flow-notice">
+          Audit entries are append-only. They begin when this feature is deployed; earlier stock edits cannot be reconstructed.
+        </div>
+        {loading ? <div className="empty">Loading stock audit entries...</div> : (
+          <div className="stock-audit-scroll">
+            <DataTable
+              empty="No admin stock changes found for this day and filter."
+              columns={['When', 'Product', 'Store', 'Action', 'Before', 'Change', 'After', 'Reason', 'Changed by']}
+              rows={auditRows}
+            />
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
 function Stores({ companyId, stores, canEdit, onChanged }: { companyId: string; stores: StoreRow[]; canEdit: boolean; onChanged: () => void }) {
   const [name, setName] = useState('');
   const [address, setAddress] = useState('');
@@ -1115,11 +1485,14 @@ function csvColumn(header: string[], names: string[], fallback = -1) {
   return fallback;
 }
 
-function Inventory({ companyId, stores, products, categories, canEdit, queryText, onQuery, onChanged }: { companyId: string; stores: StoreRow[]; products: ProductRow[]; categories: CategoryRow[]; canEdit: boolean; queryText: string; onQuery: (value: string) => void; onChanged: () => void }) {
+function Inventory({ companyId, userId, userEmail, stores, products, categories, canEdit, queryText, onQuery, onChanged }: { companyId: string; userId: string; userEmail: string; stores: StoreRow[]; products: ProductRow[]; categories: CategoryRow[]; canEdit: boolean; queryText: string; onQuery: (value: string) => void; onChanged: () => void }) {
   const [showForm, setShowForm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [importing, setImporting] = useState(false);
   const [message, setMessage] = useState('');
+  const [restockItem, setRestockItem] = useState<ProductRow | null>(null);
+  const [restockQuantity, setRestockQuantity] = useState('');
+  const [restockReason, setRestockReason] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [storeFilter, setStoreFilter] = useState('all');
   const [draft, setDraft] = useState({ name: '', category: '', newCategory: '', storeId: stores[0]?.id || '', price: '', cost: '', stock: '', minStock: '5' });
@@ -1131,7 +1504,7 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
     `${item.name ?? ''} ${item.category ?? ''}`.toLowerCase().includes(queryText.toLowerCase()));
   const selectedProducts = visibleProducts.filter((item) => selectedIds.has(item.id));
   const allProductsSelected = visibleProducts.length > 0 && selectedProducts.length === visibleProducts.length;
-  const inventoryColumns = '36px minmax(140px, 1.4fr) minmax(110px, 1fr) minmax(110px, 1fr) 90px 100px 100px 190px';
+  const inventoryColumns = '36px minmax(140px, 1.4fr) minmax(110px, 1fr) minmax(110px, 1fr) 90px 100px 100px 250px';
 
   useEffect(() => {
     if (!draft.storeId && stores[0]?.id) setDraft((current) => ({ ...current, storeId: stores[0].id }));
@@ -1140,19 +1513,58 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
   async function addProduct(event: React.FormEvent) {
     event.preventDefault();
     if (!canEdit || !draft.name.trim() || !draft.storeId) return;
+    const stock = Number(draft.stock || 0);
+    if (!Number.isFinite(stock) || stock < 0) {
+      setMessage('Enter a valid opening stock quantity.');
+      return;
+    }
     setBusy(true);
     setMessage('');
     try {
       const categoryName = (draft.category === '__new__' ? draft.newCategory : draft.category).trim();
       const now = new Date().toISOString();
       const productId = `prd_${crypto.randomUUID()}`;
-      const writes: Promise<unknown>[] = [];
+      const batch = writeBatch(db);
       if (categoryName) {
         const categoryId = await stableId('cat', `${companyId}:${categoryName}`);
-        writes.push(setDoc(doc(db, 'companies', companyId, 'categories', categoryId), { id: categoryId, sync_id: categoryId, company_id: companyId, name: categoryName, normalized_name: categoryName.toLowerCase(), created_at: now, updated_at: now, sync_status: 'pending', version: 1 }, { merge: true }));
+        batch.set(doc(db, 'companies', companyId, 'categories', categoryId), { id: categoryId, sync_id: categoryId, company_id: companyId, name: categoryName, normalized_name: categoryName.toLowerCase(), created_at: now, updated_at: now, sync_status: 'pending', version: 1 }, { merge: true });
       }
-      writes.push(setDoc(doc(db, 'companies', companyId, 'products', productId), { id: productId, sync_id: productId, company_id: companyId, store_id: draft.storeId, name: draft.name.trim(), category: categoryName, price: Number(draft.price || 0), cost: Number(draft.cost || 0), stock_quantity: Number(draft.stock || 0), min_stock_level: Number(draft.minStock || 0), created_at: now, updated_at: now, sync_status: 'pending', version: 1 }));
-      await Promise.all(writes);
+      batch.set(doc(db, 'companies', companyId, 'products', productId), {
+        id: productId,
+        sync_id: productId,
+        company_id: companyId,
+        store_id: draft.storeId,
+        name: draft.name.trim(),
+        category: categoryName,
+        price: Number(draft.price || 0),
+        cost: Number(draft.cost || 0),
+        stock_quantity: stock,
+        min_stock_level: Number(draft.minStock || 0),
+        created_at: now,
+        updated_at: now,
+        sync_status: 'pending',
+        version: 1,
+      });
+      if (stock > 0) {
+        const records = createStockChangeRecords({
+          companyId,
+          productId,
+          productSyncId: productId,
+          localProductId: productId,
+          productName: draft.name.trim(),
+          storeId: draft.storeId,
+          actorId: userId,
+          actorEmail: userEmail,
+          action: 'opening_stock',
+          reason: 'Opening stock set when product was created',
+          quantityBefore: 0,
+          quantityAfter: stock,
+          createdAt: now,
+        });
+        batch.set(doc(db, 'companies', companyId, 'inventory_movements', records.movementId), records.movement);
+        batch.set(doc(db, 'companies', companyId, 'inventory_audit_logs', records.auditId), records.audit);
+      }
+      await batch.commit();
       setDraft({ name: '', category: categoryName, newCategory: '', storeId: draft.storeId, price: '', cost: '', stock: '', minStock: '5' });
       setMessage('Product added.');
       setShowForm(false);
@@ -1181,6 +1593,11 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
 
   async function saveEdit(item: ProductRow) {
     if (!canEdit || !editDraft.name.trim()) return;
+    const nextStock = Number(editDraft.stock || 0);
+    if (!Number.isFinite(nextStock)) {
+      setMessage('Enter a valid stock quantity.');
+      return;
+    }
     setBusy(true);
     setMessage('');
     try {
@@ -1199,25 +1616,173 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
           version: 1,
         }, { merge: true });
       }
-      await updateDoc(doc(db, 'companies', companyId, 'products', item.id), {
-        name: editDraft.name.trim(),
-        category: categoryName,
-        store_id: editDraft.storeId,
-        price: Number(editDraft.price || 0),
-        cost: Number(editDraft.cost || 0),
-        stock_quantity: Number(editDraft.stock || 0),
-        min_stock_level: Number(editDraft.minStock || 0),
-        barcode: editDraft.barcode.trim() || null,
-        sku: editDraft.sku.trim() || null,
-        updated_at: now,
-        sync_status: 'pending',
-        version: Number(item.version ?? 1) + 1,
+      const productRef = doc(db, 'companies', companyId, 'products', item.id);
+      const expectedUpdatedAt = parseFirestoreDate(item.updated_at)?.getTime() ?? null;
+      await runTransaction(db, async (transaction) => {
+        const snapshot = await transaction.get(productRef);
+        if (!snapshot.exists()) throw new Error('PRODUCT_MISSING');
+        const latestProduct = snapshot.data() as ProductRow;
+        const latestUpdatedAt = parseFirestoreDate(latestProduct.updated_at)?.getTime() ?? null;
+        const latestVersion = Number(latestProduct.version ?? 1);
+        if (latestVersion !== Number(item.version ?? 1) || latestUpdatedAt !== expectedUpdatedAt) {
+          throw new Error('STOCK_CHANGED');
+        }
+        const previousStock = Number(latestProduct.stock_quantity ?? 0);
+        if (!Number.isFinite(previousStock)) throw new Error('INVALID_STOCK');
+
+        transaction.update(productRef, {
+          name: editDraft.name.trim(),
+          category: categoryName,
+          store_id: editDraft.storeId,
+          price: Number(editDraft.price || 0),
+          cost: Number(editDraft.cost || 0),
+          stock_quantity: nextStock,
+          min_stock_level: Number(editDraft.minStock || 0),
+          barcode: editDraft.barcode.trim() || null,
+          sku: editDraft.sku.trim() || null,
+          updated_at: now,
+          sync_status: 'pending',
+          version: latestVersion + 1,
+        });
+
+        if (nextStock !== previousStock) {
+          const records = createStockChangeRecords({
+            companyId,
+            productId: item.id,
+            productSyncId: latestProduct.sync_id || item.sync_id || item.id,
+            localProductId: latestProduct.id ?? item.local_id ?? item.id,
+            productName: editDraft.name.trim(),
+            storeId: editDraft.storeId,
+            actorId: userId,
+            actorEmail: userEmail,
+            action: 'adjustment',
+            reason: `Stock edited from ${formatQuantity(previousStock)} to ${formatQuantity(nextStock)}`,
+            quantityBefore: previousStock,
+            quantityAfter: nextStock,
+            createdAt: now,
+          });
+          transaction.set(doc(db, 'companies', companyId, 'inventory_movements', records.movementId), records.movement);
+          transaction.set(doc(db, 'companies', companyId, 'inventory_audit_logs', records.auditId), records.audit);
+        }
       });
       setEditingId('');
       setMessage('Product updated.');
       onChanged();
     } catch (error) {
-      setMessage(friendlyError(error, 'Unable to update the product. Please try again.'));
+      const fallback = error instanceof Error && error.message === 'STOCK_CHANGED'
+        ? 'This product changed while you were editing it. Refresh inventory and try again.'
+        : 'Unable to update the product. Please try again.';
+      setMessage(friendlyError(error, fallback));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function receiveStock(event: React.FormEvent) {
+    event.preventDefault();
+    if (!canEdit || !restockItem || busy) return;
+    const quantity = Number(restockQuantity);
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      setMessage('Enter a quantity greater than zero.');
+      return;
+    }
+
+    setBusy(true);
+    setMessage('');
+    try {
+      const productRef = doc(db, 'companies', companyId, 'products', restockItem.id);
+      const initialSnapshot = await getDoc(productRef);
+      if (!initialSnapshot.exists()) throw new Error('PRODUCT_MISSING');
+      const initialProduct = initialSnapshot.data() as ProductRow;
+      const productSyncId = initialProduct.sync_id || restockItem.sync_id || restockItem.id;
+      const localProductId = restockItem.local_id ?? initialProduct.id;
+      const movementCollection = collection(db, 'companies', companyId, 'inventory_movements');
+      const movementQueries = [
+        getDocs(query(movementCollection, where('product_sync_id', '==', productSyncId))),
+      ];
+      if (localProductId !== undefined && localProductId !== null) {
+        movementQueries.push(getDocs(query(movementCollection, where('product_id', '==', localProductId))));
+      }
+      const movementSnapshots = await Promise.all(movementQueries);
+      const uniqueMovements = new Map<string, InventoryMovementRow>();
+      for (const snapshot of movementSnapshots) {
+        for (const movementDoc of snapshot.docs) {
+          uniqueMovements.set(movementDoc.id, { ...movementDoc.data(), id: movementDoc.id } as InventoryMovementRow);
+        }
+      }
+
+      const stockAnchor = parseFirestoreDate(initialProduct.updated_at) || parseFirestoreDate(initialProduct.created_at);
+      const stockAnchorTime = stockAnchor?.getTime();
+      const recordedMovementsSinceAnchor = Array.from(uniqueMovements.values()).reduce((sum, movement) => {
+        if (movement.store_id !== initialProduct.store_id) return sum;
+        const matchesProduct = movement.product_sync_id
+          ? movement.product_sync_id === productSyncId
+          : String(movement.product_id ?? '') === String(localProductId ?? '');
+        if (!matchesProduct) return sum;
+        const movementTime = parseFirestoreDate(movement.created_at)?.getTime();
+        if (stockAnchorTime === undefined || movementTime === undefined || movementTime <= stockAnchorTime) return sum;
+        return sum + Number(movement.quantity_delta ?? 0);
+      }, 0);
+      const currentStock = Number(initialProduct.stock_quantity ?? 0) + recordedMovementsSinceAnchor;
+      if (!Number.isFinite(currentStock)) throw new Error('INVALID_STOCK');
+      const nextStock = currentStock + quantity;
+      if (!Number.isFinite(nextStock)) throw new Error('INVALID_STOCK');
+
+      const version = Number(initialProduct.version ?? 1);
+      const updatedAt = parseFirestoreDate(initialProduct.updated_at)?.getTime() ?? null;
+      const now = new Date().toISOString();
+      const reason = restockReason.trim() || 'Stock received';
+      await runTransaction(db, async (transaction) => {
+        const latestSnapshot = await transaction.get(productRef);
+        if (!latestSnapshot.exists()) throw new Error('PRODUCT_MISSING');
+        const latestProduct = latestSnapshot.data() as ProductRow;
+        const latestUpdatedAt = parseFirestoreDate(latestProduct.updated_at)?.getTime() ?? null;
+        if (Number(latestProduct.version ?? 1) !== version || latestUpdatedAt !== updatedAt) {
+          throw new Error('STOCK_CHANGED');
+        }
+        if (latestProduct.deleted_at || latestProduct.store_id !== initialProduct.store_id) {
+          throw new Error('PRODUCT_UNAVAILABLE');
+        }
+
+        transaction.update(productRef, {
+          stock_quantity: nextStock,
+          updated_at: now,
+          sync_status: 'pending',
+          version: version + 1,
+        });
+        const records = createStockChangeRecords({
+          companyId,
+          productId: restockItem.id,
+          productSyncId,
+          localProductId,
+          productName: initialProduct.name || restockItem.name || restockItem.id,
+          storeId: initialProduct.store_id || restockItem.store_id || '',
+          actorId: userId,
+          actorEmail: userEmail,
+          action: 'restock',
+          reason,
+          quantityBefore: currentStock,
+          quantityAfter: nextStock,
+          createdAt: now,
+        });
+        transaction.set(doc(movementCollection, records.movementId), records.movement);
+        transaction.set(doc(db, 'companies', companyId, 'inventory_audit_logs', records.auditId), records.audit);
+      });
+
+      setRestockItem(null);
+      setRestockQuantity('');
+      setRestockReason('');
+      setMessage(`Restocked ${restockItem.name || 'product'} by ${quantity}.`);
+      onChanged();
+    } catch (error) {
+      const fallback = error instanceof Error && error.message === 'STOCK_CHANGED'
+        ? 'Stock changed while you were recording this delivery. Refresh the inventory and try again.'
+        : error instanceof Error && error.message === 'PRODUCT_MISSING'
+          ? 'This product no longer exists. Refresh the inventory and try again.'
+          : error instanceof Error && error.message === 'PRODUCT_UNAVAILABLE'
+            ? 'This product is no longer available at this store.'
+            : 'Unable to record the restock. Please try again.';
+      setMessage(friendlyError(error, fallback));
     } finally {
       setBusy(false);
     }
@@ -1302,9 +1867,10 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
       const existingByName = new Map(storeProducts.map((item) => [item.name?.trim().toLowerCase(), item]));
       const existingByBarcode = new Map(storeProducts.filter((item) => item.barcode).map((item) => [item.barcode?.trim().toLowerCase(), item]));
       const existingBySku = new Map(storeProducts.filter((item) => item.sku).map((item) => [item.sku?.trim().toLowerCase(), item]));
-      for (let start = 0; start < dataRows.length; start += 400) {
+      const importedStockByProduct = new Map<string, number>();
+      for (let start = 0; start < dataRows.length; start += 100) {
         const batch = writeBatch(db);
-        const chunk = dataRows.slice(start, start + 400);
+        const chunk = dataRows.slice(start, start + 100);
         for (const row of chunk) {
           const valueAt = (index: number) => index >= 0 && index < row.length ? row[index]?.trim() || '' : '';
           const name = valueAt(nameIndex);
@@ -1329,6 +1895,8 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
             || (sku && existingBySku.get(sku.toLowerCase()))
             || existingByName.get(name.toLowerCase());
           const productId = existing?.id || `prd_${crypto.randomUUID()}`;
+          const stock = Number(valueAt(stockIndex) || 0);
+          if (!Number.isFinite(stock)) throw new Error(`Invalid stock quantity for ${name}.`);
           const payload = {
             id: productId,
             sync_id: existing?.sync_id || productId,
@@ -1338,7 +1906,7 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
             description: valueAt(descriptionIndex),
             price: Number(valueAt(priceIndex) || 0),
             cost: Number(valueAt(costIndex) || 0),
-            stock_quantity: Number(valueAt(stockIndex) || 0),
+            stock_quantity: stock,
             min_stock_level: Number(valueAt(minStockIndex) || 5),
             barcode: barcode || null,
             category,
@@ -1349,6 +1917,31 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
             version: existing ? Number(existing.version ?? 1) + 1 : 1,
           };
           batch.set(doc(db, 'companies', companyId, 'products', productId), payload, { merge: true });
+          const stockBefore = importedStockByProduct.get(productId)
+            ?? Number(existing?.stock_quantity ?? 0);
+          if (!Number.isFinite(stockBefore)) throw new Error(`Invalid existing stock quantity for ${name}.`);
+          if (stock !== stockBefore) {
+            const records = createStockChangeRecords({
+              companyId,
+              productId,
+              productSyncId: payload.sync_id,
+              localProductId: existing?.local_id ?? existing?.id ?? productId,
+              productName: name,
+              storeId,
+              actorId: userId,
+              actorEmail: userEmail,
+              action: existing ? 'csv_import' : 'opening_stock',
+              reason: existing
+                ? `CSV import: ${file.name}`
+                : `Opening stock imported from ${file.name}`,
+              quantityBefore: stockBefore,
+              quantityAfter: stock,
+              createdAt: now,
+            });
+            batch.set(doc(db, 'companies', companyId, 'inventory_movements', records.movementId), records.movement);
+            batch.set(doc(db, 'companies', companyId, 'inventory_audit_logs', records.auditId), records.audit);
+          }
+          importedStockByProduct.set(productId, stock);
           if (existing) updated++; else imported++;
         }
         await batch.commit();
@@ -1385,7 +1978,7 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
         <label>Minimum stock<input type="number" min="0" step="any" value={draft.minStock} onChange={(event) => setDraft({ ...draft, minStock: event.target.value })} required /></label>
         <button className="primary" disabled={busy || !draft.storeId}>{busy ? 'Saving...' : 'Save product'}</button>
       </form>}
-      {message && <div className={`banner ${message === 'Product added.' || message === 'Product updated.' || message === 'Product deleted.' || message.startsWith('CSV imported:') || message.endsWith(' products deleted.') ? 'notice' : 'error'}`}>{message}</div>}
+      {message && <div className={`banner ${message === 'Product added.' || message === 'Product updated.' || message === 'Product deleted.' || message.startsWith('Restocked ') || message.startsWith('CSV imported:') || message.endsWith(' products deleted.') ? 'notice' : 'error'}`}>{message}</div>}
       <div className="toolbar">
         <div className="search-box"><Search size={16} /><input value={queryText} onChange={(event) => { setSelectedIds(new Set()); onQuery(event.target.value); }} placeholder="Search products" /></div>
         <select aria-label="Filter inventory by store" value={storeFilter} onChange={(event) => { setStoreFilter(event.target.value); setSelectedIds(new Set()); }}>
@@ -1440,6 +2033,11 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
             <span>${Number(item.price ?? 0).toFixed(2)}</span>
             <div className="row-actions">
               {canEdit && <>
+                <button className="secondary row-edit-button" type="button" disabled={busy} onClick={() => {
+                  setRestockItem(item);
+                  setRestockQuantity('');
+                  setRestockReason('');
+                }}><PackagePlus size={14} /> Restock</button>
                 <button className="secondary row-edit-button" type="button" disabled={busy} onClick={() => startEdit(item)}><Pencil size={14} /> Edit</button>
                 <button className="danger-button row-delete-button" type="button" disabled={busy} aria-label={`Delete ${item.name || 'product'}`} onClick={() => deleteProducts([item])}><Trash2 size={14} /> Delete</button>
               </>}
@@ -1448,6 +2046,22 @@ function Inventory({ companyId, stores, products, categories, canEdit, queryText
         ))}
         {visibleProducts.length === 0 && <div className="empty">No products found for this store and search.</div>}
       </div>
+      {restockItem && <div className="modal-backdrop" role="presentation">
+        <form className="stock-restock-dialog" onSubmit={receiveStock}>
+          <div>
+            <p className="eyebrow">Inventory update</p>
+            <h2>Receive stock</h2>
+            <p><strong>{restockItem.name || restockItem.id}</strong></p>
+            <p>Enter the quantity delivered. This adds to existing stock; it does not replace it.</p>
+          </div>
+          <label>Quantity received<input type="number" min="0" step="any" value={restockQuantity} onChange={(event) => setRestockQuantity(event.target.value)} autoFocus required /></label>
+          <label>Supplier, invoice, or note (optional)<input value={restockReason} onChange={(event) => setRestockReason(event.target.value)} maxLength={120} /></label>
+          <div className="dialog-actions">
+            <button type="button" className="secondary" disabled={busy} onClick={() => setRestockItem(null)}>Cancel</button>
+            <button className="primary" disabled={busy}>{busy ? 'Recording...' : 'Record delivery'}</button>
+          </div>
+        </form>
+      </div>}
     </section>
   );
 }

@@ -3,7 +3,7 @@ description: Modern mobile Point of Sale (POS) system for shops, bars, and whole
 
 publish_to: 'none'
 
-version: 1.0.0+1
+version: 1.0.10+11
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
