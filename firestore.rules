@@ -15,6 +15,14 @@ service cloud.firestore {
       return signedIn()
         && (isBootstrapSuperAdmin() || exists(platformAdminPath(request.auth.uid)));
     }
+    function validMobileDownloadConfig() {
+      return request.resource.data.keys().hasOnly(['download_url', 'updated_at', 'updated_by'])
+        && request.resource.data.keys().hasAll(['download_url', 'updated_at', 'updated_by'])
+        && request.resource.data.download_url is string
+        && request.resource.data.download_url.matches('https://.+')
+        && request.resource.data.updated_at is timestamp
+        && request.resource.data.updated_by == request.auth.uid;
+    }
     function companyIsActive(companyId) {
       return get(companyPath(companyId)).data.subscription_status == 'active'
         && get(companyPath(companyId)).data.operating_status == 'active';
@@ -139,6 +147,15 @@ service cloud.firestore {
         && request.resource.data.uid == adminId
         && request.resource.data.role == 'super_admin';
       allow delete: if isBootstrapSuperAdmin() && adminId != request.auth.uid;
+    }
+
+    match /app_config/{configId} {
+      allow get: if configId == 'mobile_download';
+      allow list: if false;
+      allow create, update: if configId == 'mobile_download'
+        && isSuperAdmin()
+        && validMobileDownloadConfig();
+      allow delete: if false;
     }
 
     match /companies/{companyId} {

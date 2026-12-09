@@ -189,6 +189,17 @@ const canManageInventory = (role: Role) => role === 'owner' || role === 'admin' 
 const canCreateRole = (actor: Role, target: Role) => actor === 'owner' ? target !== 'owner' : target === 'manager' || target === 'cashier';
 const roleRank: Record<Role, number> = { owner: 4, admin: 3, manager: 2, cashier: 1 };
 const SUPER_ADMIN_UID = 'RAKsm1i4I3TLQA17nJulIZOx8ip2';
+const DEFAULT_APP_DOWNLOAD_URL = 'https://infinitylinesofcode.com/wp-content/uploads/2026/12/app-release-1.apk';
+
+function safeHttpsUrl(value: unknown) {
+  if (typeof value !== 'string') return null;
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === 'https:' ? url.href : null;
+  } catch {
+    return null;
+  }
+}
 
 async function stableId(prefix: string, seed: string) {
   const encoded = new TextEncoder().encode(seed.trim().toLowerCase());
@@ -212,6 +223,27 @@ function LoginScreen() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const [appDownloadUrl, setAppDownloadUrl] = useState(DEFAULT_APP_DOWNLOAD_URL);
+  const [downloadLinkWarning, setDownloadLinkWarning] = useState('');
+
+  useEffect(() => onSnapshot(doc(db, 'app_config', 'mobile_download'), (snapshot) => {
+    if (!snapshot.exists()) {
+      setAppDownloadUrl(DEFAULT_APP_DOWNLOAD_URL);
+      setDownloadLinkWarning('');
+      return;
+    }
+    const configuredUrl = safeHttpsUrl(snapshot.data().download_url);
+    if (!configuredUrl) {
+      setAppDownloadUrl(DEFAULT_APP_DOWNLOAD_URL);
+      setDownloadLinkWarning('The latest download link is invalid; the default link is shown.');
+      return;
+    }
+    setAppDownloadUrl(configuredUrl);
+    setDownloadLinkWarning('');
+  }, () => {
+    setAppDownloadUrl(DEFAULT_APP_DOWNLOAD_URL);
+    setDownloadLinkWarning('The latest download link could not be loaded; the default link is shown.');
+  }), []);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -324,7 +356,7 @@ function LoginScreen() {
         {resettingPassword && <button className="text-button" type="button" onClick={() => { setResettingPassword(false); setError(''); setNotice(''); }}>Back to sign in</button>}
         <a
           className="secondary app-download"
-          href="https://infinitylinesofcode.com/wp-content/uploads/2026/12/app-release.apk"
+          href={appDownloadUrl}
         >
           <svg className="android-mark" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M7.2 4.2 5.8 2m11 2.2L18.2 2" fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth="1.5" />
@@ -339,6 +371,7 @@ function LoginScreen() {
           </svg>
           <span>Download ShopaFlow for Android</span>
         </a>
+        {downloadLinkWarning && <p className="download-link-warning">{downloadLinkWarning}</p>}
       </form>
     </main>
   );
@@ -614,7 +647,7 @@ function SuperAdminApp({ user }: { user: User }) {
   const [error, setError] = useState('');
   const [queryText, setQueryText] = useState('');
   const [filter, setFilter] = useState<'all' | SubscriptionStatus | 'archived'>('all');
-  const [view, setView] = useState<'shops' | 'calendar'>('shops');
+  const [view, setView] = useState<'shops' | 'calendar' | 'download'>('shops');
   const [paymentCompany, setPaymentCompany] = useState<CompanyRow | null>(null);
   const [paymentAmount, setPaymentAmount] = useState('');
   const [paymentCurrency, setPaymentCurrency] = useState('USD');
@@ -779,23 +812,24 @@ function SuperAdminApp({ user }: { user: User }) {
         <nav className="super-nav">
           <button className={view === 'shops' ? 'active' : ''} onClick={() => setView('shops')}><Building2 size={18} /> Shop access</button>
           <button className={view === 'calendar' ? 'active' : ''} onClick={() => setView('calendar')}><CalendarDays size={18} /> Payment calendar</button>
+          <button className={view === 'download' ? 'active' : ''} onClick={() => setView('download')}><Files size={18} /> App download</button>
         </nav>
         <div className="aside-user"><span>{user.email}</span><strong>Super admin</strong></div>
         <button className="ghost" onClick={() => signOut(auth)}><LogOut size={18} /> Sign out</button>
       </aside>
       <main className="super-main">
         <header className="super-header">
-          <div><p className="eyebrow">Platform control centre</p><h1>{view === 'shops' ? 'Subscription access' : 'Payment calendar'}</h1><p>{view === 'shops' ? 'Activate paid shops or pause access when a subscription is outstanding.' : 'A lightweight 30-day payment schedule anchored to each shop signup date.'}</p></div>
-          <button className="secondary" onClick={loadCompanies} disabled={loading}><RefreshCw size={16} /> {loading ? 'Refreshing...' : 'Refresh'}</button>
+          <div><p className="eyebrow">Platform control centre</p><h1>{view === 'shops' ? 'Subscription access' : view === 'calendar' ? 'Payment calendar' : 'App download link'}</h1><p>{view === 'shops' ? 'Activate paid shops or pause access when a subscription is outstanding.' : view === 'calendar' ? 'A lightweight 30-day payment schedule anchored to each shop signup date.' : 'Manage the public Android download link without redeploying the dashboard.'}</p></div>
+          {view !== 'download' && <button className="secondary" onClick={loadCompanies} disabled={loading}><RefreshCw size={16} /> {loading ? 'Refreshing...' : 'Refresh'}</button>}
         </header>
         {error && <div className="banner error"><AlertTriangle size={16} />{error}</div>}
-        <section className="super-metrics">
+        {view !== 'download' && <section className="super-metrics">
           <div><span>Total shops</span><strong>{companies.length - archivedCount}</strong><small>Active tenant records</small></div>
           <div className="success"><span>Operating</span><strong>{activeCount}</strong><small>Subscription active</small></div>
           <div className="warning"><span>Due within 7 days</span><strong>{dueSoonCount}</strong><small>Including payments due today</small></div>
           <div className="danger"><span>Overdue</span><strong>{overdueCount}</strong><small>Needs subscription follow-up</small></div>
           <div><span>Archived</span><strong>{archivedCount}</strong><small>Recoverable tenant records</small></div>
-        </section>
+        </section>}
         {view === 'shops' && <section className="shop-directory">
           <div className="directory-head"><div><h2>Shop directory</h2><p>Changes take effect in the POS and back office immediately.</p></div><div className="directory-tools"><label className="search-box"><Search size={16} /><input value={queryText} onChange={(event) => setQueryText(event.target.value)} placeholder="Search shops" /></label><select value={filter} onChange={(event) => setFilter(event.target.value as typeof filter)}><option value="all">All statuses</option><option value="active">Active</option><option value="pending">Payment pending</option><option value="archived">Archived</option></select></div></div>
           <div className="shop-list">
@@ -828,6 +862,7 @@ function SuperAdminApp({ user }: { user: User }) {
             {loading && <div className="empty">Loading payment schedule...</div>}
           </div>
         </section>}
+        {view === 'download' && <MobileDownloadSettings user={user} />}
       </main>
       {paymentCompany && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPaymentCompany(null); }}>
         <form className="payment-dialog" onSubmit={recordPayment}>
@@ -839,6 +874,76 @@ function SuperAdminApp({ user }: { user: User }) {
         </form>
       </div>}
     </div>
+  );
+}
+
+function MobileDownloadSettings({ user }: { user: User }) {
+  const [downloadUrl, setDownloadUrl] = useState(DEFAULT_APP_DOWNLOAD_URL);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    getDoc(doc(db, 'app_config', 'mobile_download')).then((snapshot) => {
+      if (!active || !snapshot.exists()) return;
+      const configuredUrl = safeHttpsUrl(snapshot.data().download_url);
+      if (!configuredUrl) {
+        setError('The saved download URL is invalid. The default link is still active.');
+        return;
+      }
+      setDownloadUrl(configuredUrl);
+    }).catch((err) => {
+      if (active) setError(friendlyError(err, 'Unable to load the saved download link.'));
+    }).finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => { active = false; };
+  }, []);
+
+  async function saveDownloadUrl(event: React.FormEvent) {
+    event.preventDefault();
+    const validatedUrl = safeHttpsUrl(downloadUrl);
+    if (!validatedUrl) {
+      setError('Enter a valid HTTPS download URL.');
+      setNotice('');
+      return;
+    }
+
+    setSaving(true);
+    setError('');
+    setNotice('');
+    try {
+      await setDoc(doc(db, 'app_config', 'mobile_download'), {
+        download_url: validatedUrl,
+        updated_at: serverTimestamp(),
+        updated_by: user.uid,
+      });
+      setDownloadUrl(validatedUrl);
+      setNotice('The public Android download link has been updated.');
+    } catch (err) {
+      setError(friendlyError(err, 'Unable to save the download link.'));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const previewUrl = safeHttpsUrl(downloadUrl) ?? DEFAULT_APP_DOWNLOAD_URL;
+
+  return (
+    <section className="mobile-release-settings">
+      <div className="section-head">
+        <div><h2>Android app download</h2><p>The sign-in page reads this link directly from Firestore. Link changes do not require a dashboard deployment.</p></div>
+      </div>
+      {error && <div className="banner error"><AlertTriangle size={16} />{error}</div>}
+      {notice && <div className="banner notice"><CheckCircle2 size={16} />{notice}</div>}
+      <form className="download-settings-form" onSubmit={saveDownloadUrl}>
+        <label>Download URL<input type="url" value={downloadUrl} onChange={(event) => setDownloadUrl(event.target.value)} placeholder="https://example.com/app-release.apk" required /></label>
+        <a href={previewUrl} target="_blank" rel="noopener noreferrer">{previewUrl}</a>
+        <button className="primary" disabled={loading || saving}>{loading ? 'Loading...' : saving ? 'Saving...' : 'Save download link'}</button>
+      </form>
+    </section>
   );
 }
 

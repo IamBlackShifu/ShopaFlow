@@ -26,6 +26,7 @@ label { display: grid; gap: 6px; font-weight: 700; color: #344256; font-size: 13
 .android-mark { width: 16px; height: 16px; flex: 0 0 auto; color: #344256; }
 .app-download:hover { background: #f8fafc; }
 .app-download:focus-visible { outline: 3px solid rgba(31, 122, 90, .3); outline-offset: 2px; }
+.download-link-warning { margin-top: -8px; color: #b54708 !important; font-size: 12px; }
 .banner { display: flex; align-items: center; gap: 8px; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
 .error { color: #b42318; background: #fff1f0; border: 1px solid #ffd3ce; }
 .notice { color: #176b4d; background: #ecfdf3; border: 1px solid #bbebcf; }
@@ -185,6 +186,10 @@ section { background: #fff; border: 1px solid #e2e6ee; border-radius: 10px; padd
 .pause-button { color: #b42318; background: #fff1f0; border: 1px solid #ffd3ce; }
 .record-button { color: #176b4d; background: #edf8f3; border: 1px solid #cce9da; }
 .billing-calendar { margin-top: 20px; padding: 0; overflow: hidden; border-radius: 13px; box-shadow: 0 8px 30px rgba(22,32,51,.045); }
+.mobile-release-settings { margin-top: 20px; }
+.download-settings-form { display: grid; gap: 14px; max-width: 760px; }
+.download-settings-form > a { overflow-wrap: anywhere; color: #176b4d; font-size: 13px; }
+.download-settings-form > button { justify-self: start; }
 .cycle-pill { display: inline-flex; align-items: center; gap: 7px; padding: 7px 10px; border-radius: 999px; background: #edf8f3; color: #176b4d; font-size: 12px; font-weight: 800; white-space: nowrap; }
 .calendar-list { display: grid; }
 .calendar-row { display: grid; grid-template-columns: 58px minmax(180px,1fr) minmax(190px,.8fr) auto; gap: 18px; align-items: center; padding: 16px 22px; border-bottom: 1px solid #edf0ee; }

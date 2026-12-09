@@ -104,6 +104,42 @@ async function run(name, test) {
 }
 
 try {
+  await run('public can read the mobile app download link', async () => {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      await setDoc(doc(context.firestore(), 'app_config', 'mobile_download'), {
+        download_url: 'https://example.test/app-release.apk',
+        updated_at: Timestamp.now(),
+        updated_by: superAdminId,
+      });
+    });
+    const db = testEnv.unauthenticatedContext().firestore();
+    await assertSucceeds(getDoc(doc(db, 'app_config', 'mobile_download')));
+  });
+
+  await run('only super admins can set valid mobile app download links', async () => {
+    const superAdminDb = testEnv.authenticatedContext(superAdminId).firestore();
+    const configRef = doc(superAdminDb, 'app_config', 'mobile_download');
+    await assertSucceeds(setDoc(configRef, {
+      download_url: 'https://example.test/app-release.apk',
+      updated_at: Timestamp.now(),
+      updated_by: superAdminId,
+    }));
+    await assertFails(setDoc(configRef, {
+      download_url: 'http://example.test/app-release.apk',
+      updated_at: Timestamp.now(),
+      updated_by: superAdminId,
+    }));
+    await assertFails(deleteDoc(configRef));
+
+    const companyUserDb = testEnv.authenticatedContext(ownerId).firestore();
+    await assertSucceeds(getDoc(doc(companyUserDb, 'app_config', 'mobile_download')));
+    await assertFails(setDoc(doc(companyUserDb, 'app_config', 'mobile_download'), {
+      download_url: 'https://example.test/other.apk',
+      updated_at: Timestamp.now(),
+      updated_by: ownerId,
+    }));
+  });
+
   await run('owner can atomically create an admin', async () => {
     await seedCompany();
     const db = testEnv.authenticatedContext(ownerId).firestore();
