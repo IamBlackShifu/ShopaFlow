@@ -2,8 +2,12 @@ import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'db_service.dart';
+
+const _tenantHealthWriteInterval = Duration(minutes: 15);
 
 class SyncRunResult {
   final bool configured;
@@ -83,6 +87,8 @@ class FirebaseSyncService {
       }
     }
 
+    await _publishTenantHealth(firestore, failed);
+
     return SyncRunResult(
       configured: true,
       attempted: pending.length,
@@ -117,6 +123,7 @@ class FirebaseSyncService {
     required String companyId,
     required String storeId,
     String? userId,
+    Duration? minimumInterval,
   }) async {
     if (Firebase.apps.isEmpty) {
       return const PullRunResult(
@@ -128,6 +135,26 @@ class FirebaseSyncService {
 
     final firestore = _firestore ?? FirebaseFirestore.instance;
     final companyRef = firestore.collection('companies').doc(companyId);
+    final throttleKey = 'last_cloud_pull_attempt_${companyId}_$storeId';
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      if (minimumInterval != null) {
+        final previousAttempt = preferences.getInt(throttleKey);
+        if (previousAttempt != null &&
+            DateTime.now().millisecondsSinceEpoch - previousAttempt <
+                minimumInterval.inMilliseconds) {
+          return const PullRunResult(
+            configured: true,
+            records: 0,
+            message: 'Cloud refresh is within the automatic refresh interval.',
+          );
+        }
+      }
+      await preferences.setInt(
+          throttleKey, DateTime.now().millisecondsSinceEpoch);
+    } on Exception catch (error) {
+      debugPrint('Unable to apply local cloud-pull throttle: $error');
+    }
     var records = 0;
     try {
       final companySnap = await companyRef.get();
@@ -190,6 +217,51 @@ class FirebaseSyncService {
     }
 
     return PullRunResult(configured: true, records: records);
+  }
+
+  Future<void> _publishTenantHealth(
+      FirebaseFirestore firestore, int failed) async {
+    final companyId = _databaseService.companyId;
+    final storeId = _databaseService.storeId;
+    if (companyId == DatabaseService.defaultCompanyId ||
+        storeId == DatabaseService.defaultStoreId) {
+      return;
+    }
+
+    final key = 'last_tenant_health_write_${companyId}_$storeId';
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final now = DateTime.now();
+      final previousWrite = preferences.getInt(key);
+      if (previousWrite != null &&
+          now.millisecondsSinceEpoch - previousWrite <
+              _tenantHealthWriteInterval.inMilliseconds) {
+        return;
+      }
+
+      await preferences.setInt(key, now.millisecondsSinceEpoch);
+      final pendingCount = await _databaseService.getRetryableSyncCount();
+      final status = failed > 0
+          ? 'attention'
+          : pendingCount > 0
+              ? 'pending'
+              : 'healthy';
+      await firestore
+          .collection('platform_tenant_health')
+          .doc('${companyId}__$storeId')
+          .set({
+        'company_id': companyId,
+        'store_id': storeId,
+        'last_attempt_at': FieldValue.serverTimestamp(),
+        'status': status,
+        'pending_count': pendingCount,
+        'failed_count': failed,
+      });
+    } on FirebaseException catch (error) {
+      debugPrint('Unable to publish tenant sync health: $error');
+    } on Exception catch (error) {
+      debugPrint('Unable to prepare tenant sync health: $error');
+    }
   }
 
   Future<void> _pushQueueItem(

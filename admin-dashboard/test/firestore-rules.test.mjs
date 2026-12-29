@@ -140,6 +140,145 @@ try {
     }));
   });
 
+  await run('platform audit entries are super-admin-only and append-only', async () => {
+    const superAdminDb = testEnv.authenticatedContext(superAdminId).firestore();
+    const auditRef = doc(superAdminDb, 'platform_audit_logs', 'audit-1');
+    await assertSucceeds(setDoc(auditRef, {
+      action: 'subscription_paused',
+      actor_uid: superAdminId,
+      actor_email: 'admin@example.test',
+      company_id: companyId,
+      company_name: 'Company A',
+      summary: 'Paused tenant subscription access.',
+      created_at: Timestamp.now(),
+    }));
+    await assertSucceeds(getDoc(auditRef));
+    await assertFails(updateDoc(auditRef, { summary: 'Changed history' }));
+    await assertFails(deleteDoc(auditRef));
+
+    const companyUserDb = testEnv.authenticatedContext(ownerId).firestore();
+    await assertFails(getDoc(doc(companyUserDb, 'platform_audit_logs', 'audit-1')));
+    await assertFails(setDoc(doc(companyUserDb, 'platform_audit_logs', 'audit-2'), {
+      action: 'subscription_paused',
+      actor_uid: ownerId,
+      actor_email: 'owner@example.test',
+      company_id: companyId,
+      company_name: 'Company A',
+      summary: 'Forged action.',
+      created_at: Timestamp.now(),
+    }));
+  });
+
+  await run('platform payment records are validated, super-admin-only, and immutable', async () => {
+    await seedCompany();
+    const superAdminDb = testEnv.authenticatedContext(superAdminId).firestore();
+    const paymentRef = doc(superAdminDb, 'platform_payment_records', 'payment-1');
+    const payment = {
+      company_id: companyId,
+      company_name: 'Company A',
+      amount: 25,
+      currency: 'USD',
+      payment_reference: 'receipt-100',
+      period_started_at: Timestamp.fromDate(new Date('2026-01-01T00:00:00Z')),
+      next_payment_due_at: Timestamp.fromDate(new Date('2026-01-31T00:00:00Z')),
+      recorded_at: Timestamp.now(),
+      recorded_by_uid: superAdminId,
+      recorded_by_email: 'admin@example.test',
+    };
+    await assertSucceeds(setDoc(paymentRef, payment));
+    await assertSucceeds(getDoc(paymentRef));
+    await assertSucceeds(getDocs(collection(superAdminDb, 'platform_payment_records')));
+    await assertFails(updateDoc(paymentRef, { amount: 50 }));
+    await assertFails(deleteDoc(paymentRef));
+    await assertFails(setDoc(doc(superAdminDb, 'platform_payment_records', 'invalid-payment'), {
+      ...payment,
+      amount: 0,
+    }));
+
+    const companyUserDb = testEnv.authenticatedContext(ownerId).firestore();
+    await assertFails(getDoc(doc(companyUserDb, 'platform_payment_records', 'payment-1')));
+    await assertFails(setDoc(doc(companyUserDb, 'platform_payment_records', 'forged-payment'), {
+      ...payment,
+      recorded_by_uid: ownerId,
+    }));
+  });
+
+  await run('super-admin tenant mutations can be committed with their audit entry', async () => {
+    await seedCompany();
+    const db = testEnv.authenticatedContext(superAdminId).firestore();
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'companies', companyId), {
+      subscription_status: 'pending',
+      operating_status: 'paused',
+      suspension_reason: 'Subscription payment pending',
+      subscription_updated_at: new Date().toISOString(),
+      subscription_updated_by: superAdminId,
+    });
+    batch.set(doc(db, 'platform_audit_logs', 'atomic-audit'), {
+      action: 'subscription_paused',
+      actor_uid: superAdminId,
+      actor_email: 'admin@example.test',
+      company_id: companyId,
+      company_name: 'Company A',
+      summary: 'Paused tenant subscription access.',
+      created_at: Timestamp.now(),
+    });
+    batch.set(doc(db, 'platform_payment_records', 'atomic-payment'), {
+      company_id: companyId,
+      company_name: 'Company A',
+      amount: 25,
+      currency: 'USD',
+      payment_reference: 'receipt-101',
+      period_started_at: Timestamp.fromDate(new Date('2026-01-01T00:00:00Z')),
+      next_payment_due_at: Timestamp.fromDate(new Date('2026-01-31T00:00:00Z')),
+      recorded_at: Timestamp.now(),
+      recorded_by_uid: superAdminId,
+      recorded_by_email: 'admin@example.test',
+    });
+    await assertSucceeds(batch.commit());
+    await assertSucceeds(getDoc(doc(db, 'platform_audit_logs', 'atomic-audit')));
+    await assertSucceeds(getDoc(doc(db, 'platform_payment_records', 'atomic-payment')));
+  });
+
+  await run('tenant health reports are store-scoped and readable only by super admins', async () => {
+    await seedCompany([{ uid: 'cashier-a', role: 'cashier' }]);
+    const healthId = `${companyId}__${storeId}`;
+    const ownerDb = testEnv.authenticatedContext(ownerId).firestore();
+    const healthRef = doc(ownerDb, 'platform_tenant_health', healthId);
+    const health = {
+      company_id: companyId,
+      store_id: storeId,
+      last_attempt_at: Timestamp.now(),
+      status: 'pending',
+      pending_count: 2,
+      failed_count: 0,
+    };
+    await assertSucceeds(setDoc(healthRef, health));
+    await assertSucceeds(updateDoc(healthRef, {
+      ...health,
+      status: 'healthy',
+      pending_count: 0,
+      last_attempt_at: Timestamp.now(),
+    }));
+    await assertFails(setDoc(doc(ownerDb, 'platform_tenant_health', `${companyId}__store-b`), {
+      ...health,
+      store_id: 'store-b',
+      status: 'healthy',
+    }));
+    await assertFails(updateDoc(healthRef, { extra: 'not permitted' }));
+    await assertFails(deleteDoc(healthRef));
+
+    const cashierDb = testEnv.authenticatedContext('cashier-a').firestore();
+    await assertFails(getDoc(doc(cashierDb, 'platform_tenant_health', healthId)));
+    await assertFails(setDoc(doc(cashierDb, 'platform_tenant_health', `${companyId}__store-other`), {
+      ...health,
+      store_id: 'store-other',
+    }));
+
+    const superAdminDb = testEnv.authenticatedContext(superAdminId).firestore();
+    await assertSucceeds(getDoc(doc(superAdminDb, 'platform_tenant_health', healthId)));
+  });
+
   await run('owner can atomically create an admin', async () => {
     await seedCompany();
     const db = testEnv.authenticatedContext(ownerId).firestore();

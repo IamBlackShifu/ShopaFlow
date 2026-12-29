@@ -23,6 +23,126 @@ service cloud.firestore {
         && request.resource.data.updated_at is timestamp
         && request.resource.data.updated_by == request.auth.uid;
     }
+    function validPlatformAuditEntry() {
+      return request.resource.data.keys().hasOnly([
+          'action',
+          'actor_uid',
+          'actor_email',
+          'company_id',
+          'company_name',
+          'summary',
+          'created_at'
+        ])
+        && request.resource.data.keys().hasAll([
+          'action',
+          'actor_uid',
+          'actor_email',
+          'company_id',
+          'company_name',
+          'summary',
+          'created_at'
+        ])
+        && request.resource.data.action in [
+          'subscription_activated',
+          'subscription_paused',
+          'payment_recorded',
+          'tenant_archived',
+          'tenant_restored',
+          'mobile_download_updated'
+        ]
+        && request.resource.data.actor_uid == request.auth.uid
+        && request.resource.data.actor_email is string
+        && (request.resource.data.company_id == null || request.resource.data.company_id is string)
+        && request.resource.data.company_name is string
+        && request.resource.data.summary is string
+        && request.resource.data.created_at is timestamp;
+    }
+    function validPlatformPaymentRecord() {
+      let data = request.resource.data;
+      return data.keys().hasOnly([
+          'company_id',
+          'company_name',
+          'amount',
+          'currency',
+          'payment_reference',
+          'period_started_at',
+          'next_payment_due_at',
+          'recorded_at',
+          'recorded_by_uid',
+          'recorded_by_email'
+        ])
+        && data.keys().hasAll([
+          'company_id',
+          'company_name',
+          'amount',
+          'currency',
+          'payment_reference',
+          'period_started_at',
+          'next_payment_due_at',
+          'recorded_at',
+          'recorded_by_uid',
+          'recorded_by_email'
+        ])
+        && data.company_id is string
+        && exists(companyPath(data.company_id))
+        && data.company_name is string
+        && data.amount is number
+        && data.amount > 0
+        && data.currency in ['USD', 'ZWG', 'ZAR']
+        && data.payment_reference is string
+        && data.payment_reference.size() <= 256
+        && data.period_started_at is timestamp
+        && data.next_payment_due_at is timestamp
+        && data.next_payment_due_at > data.period_started_at
+        && data.recorded_at is timestamp
+        && data.recorded_at <= request.time
+        && data.recorded_by_uid == request.auth.uid
+        && data.recorded_by_email is string;
+    }
+    function validTenantHealth(healthId, data) {
+      let companyId = data.company_id;
+      let storeId = data.store_id;
+      let userPath = companyUserPath(companyId, request.auth.uid);
+      let tenantStorePath = storePath(companyId, storeId);
+      return data.keys().hasOnly([
+          'company_id',
+          'store_id',
+          'last_attempt_at',
+          'status',
+          'pending_count',
+          'failed_count'
+        ])
+        && data.keys().hasAll([
+          'company_id',
+          'store_id',
+          'last_attempt_at',
+          'status',
+          'pending_count',
+          'failed_count'
+        ])
+        && companyId is string
+        && storeId is string
+        && healthId == companyId + '__' + storeId
+        && exists(userPath)
+        && get(userPath).data.company_id == companyId
+        && get(userPath).data.store_id == storeId
+        && exists(tenantStorePath)
+        && get(tenantStorePath).data.company_id == companyId
+        && data.last_attempt_at is timestamp
+        && data.last_attempt_at <= request.time
+        && data.status in ['healthy', 'pending', 'attention']
+        && data.pending_count is int
+        && data.pending_count >= 0
+        && data.failed_count is int
+        && data.failed_count >= 0
+        && ((data.status == 'healthy'
+            && data.pending_count == 0
+            && data.failed_count == 0)
+          || (data.status == 'pending'
+            && data.pending_count > 0
+            && data.failed_count == 0)
+          || (data.status == 'attention' && data.failed_count > 0));
+    }
     function companyIsActive(companyId) {
       return get(companyPath(companyId)).data.subscription_status == 'active'
         && get(companyPath(companyId)).data.operating_status == 'active';
@@ -155,6 +275,28 @@ service cloud.firestore {
       allow create, update: if configId == 'mobile_download'
         && isSuperAdmin()
         && validMobileDownloadConfig();
+      allow delete: if false;
+    }
+
+    match /platform_audit_logs/{auditId} {
+      allow read: if isSuperAdmin();
+      allow create: if isSuperAdmin() && validPlatformAuditEntry();
+      allow update, delete: if false;
+    }
+
+    match /platform_payment_records/{paymentId} {
+      allow read: if isSuperAdmin();
+      allow create: if isSuperAdmin() && validPlatformPaymentRecord();
+      allow update, delete: if false;
+    }
+
+    match /platform_tenant_health/{healthId} {
+      allow read: if isSuperAdmin();
+      allow create: if signedIn() && validTenantHealth(healthId, request.resource.data);
+      allow update: if signedIn()
+        && validTenantHealth(healthId, request.resource.data)
+        && request.resource.data.company_id == resource.data.company_id
+        && request.resource.data.store_id == resource.data.store_id;
       allow delete: if false;
     }
 

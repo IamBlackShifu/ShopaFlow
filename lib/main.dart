@@ -18,6 +18,8 @@ import 'firebase_options.dart';
 import 'services/db_service.dart';
 import 'services/firebase_sync_service.dart';
 import 'services/printer_manager.dart';
+import 'services/quantity_rules.dart';
+import 'services/session_pin_service.dart';
 import 'printer_settings.dart';
 import 'package:csv/csv.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -146,7 +148,11 @@ class AuthSessionModel extends ChangeNotifier {
   static const _subscriptionDueDateKey = 'subscription_due_date';
   static const _subscriptionReasonKey = 'subscription_suspension_reason';
 
+  final SessionPinService _sessionPinService = SessionPinService();
   bool _isAuthenticated = false;
+  bool _isPinConfigured = false;
+  bool _isSessionLocked = false;
+  String? _pinStorageError;
   String _userId = DatabaseService.defaultUserId;
   String _companyId = DatabaseService.defaultCompanyId;
   String _storeId = DatabaseService.defaultStoreId;
@@ -166,6 +172,9 @@ class AuthSessionModel extends ChangeNotifier {
   Timer? _subscriptionPollTimer;
 
   bool get isAuthenticated => _isAuthenticated;
+  bool get isPinConfigured => _isPinConfigured;
+  bool get isSessionLocked => _isSessionLocked;
+  String? get pinStorageError => _pinStorageError;
   String get userId => _userId;
   String get companyId => _companyId;
   String get storeId => _storeId;
@@ -236,6 +245,73 @@ class AuthSessionModel extends ChangeNotifier {
       userId: _userId,
       role: _role,
     );
+  }
+
+  Future<void> _loadSessionPin({required bool lockIfConfigured}) async {
+    _pinStorageError = null;
+    try {
+      _isPinConfigured = await _sessionPinService.isConfigured(_userId);
+      _isSessionLocked =
+          _isAuthenticated && lockIfConfigured && _isPinConfigured;
+    } catch (error) {
+      _isPinConfigured = false;
+      _isSessionLocked = _isAuthenticated;
+      _pinStorageError = 'Secure PIN storage is unavailable: $error';
+    }
+  }
+
+  Future<void> configureSessionPin(String pin) async {
+    if (!RegExp(r'^\d{4}$').hasMatch(pin)) {
+      throw ArgumentError('PIN must contain exactly four digits.');
+    }
+    await _sessionPinService.setPin(_userId, pin);
+    _isPinConfigured = true;
+    _isSessionLocked = false;
+    _pinStorageError = null;
+    notifyListeners();
+  }
+
+  Future<PinAttemptResult> unlockSession(String pin) async {
+    final result = await _sessionPinService.verify(_userId, pin);
+    if (result.status == PinAttemptStatus.accepted) {
+      _isSessionLocked = false;
+      _pinStorageError = null;
+      notifyListeners();
+    }
+    return result;
+  }
+
+  Future<PinAttemptResult> changeSessionPin({
+    required String currentPin,
+    required String newPin,
+  }) async {
+    if (!RegExp(r'^\d{4}$').hasMatch(newPin)) {
+      throw ArgumentError('PIN must contain exactly four digits.');
+    }
+    final result = await _sessionPinService.verify(_userId, currentPin);
+    if (result.status == PinAttemptStatus.accepted) {
+      await _sessionPinService.setPin(_userId, newPin);
+      _isPinConfigured = true;
+      _pinStorageError = null;
+      notifyListeners();
+    }
+    return result;
+  }
+
+  void lockSession() {
+    if (!_isAuthenticated || _isSessionLocked) return;
+    _isSessionLocked = true;
+    notifyListeners();
+  }
+
+  Future<void> resetPinAndLogout() async {
+    await _sessionPinService.clear(_userId);
+    await logout();
+  }
+
+  Future<void> refreshSessionPinStatus() async {
+    await _loadSessionPin(lockIfConfigured: _isSessionLocked);
+    notifyListeners();
   }
 
   void _applyCompanyAccess(Map<String, dynamic>? data, {bool notify = false}) {
@@ -418,6 +494,7 @@ class AuthSessionModel extends ChangeNotifier {
     _registerId =
         _registerIdForStore(_storeId, prefs.getString(_registerIdKey));
     _role = prefs.getString(_roleKey) ?? 'owner';
+    await _loadSessionPin(lockIfConfigured: _isAuthenticated);
     await _loadCachedSubscription(prefs);
     if (Firebase.apps.isNotEmpty && FirebaseAuth.instance.currentUser != null) {
       await _loadFirebaseMembership(_userId);
@@ -456,6 +533,7 @@ class AuthSessionModel extends ChangeNotifier {
       _role = prefs.getString(_roleKey) ?? 'owner';
       _companyName = prefs.getString(_companyNameKey) ?? '';
       _phone = prefs.getString(_phoneKey) ?? '';
+      await _loadSessionPin(lockIfConfigured: false);
       _subscriptionResolved = false;
       await _loadCachedSubscription(prefs);
       await _loadFirebaseMembership(_userId);
@@ -526,6 +604,7 @@ class AuthSessionModel extends ChangeNotifier {
     _operatingStatus = 'paused';
     _suspensionReason = 'Awaiting subscription activation';
     _subscriptionResolved = true;
+    await _loadSessionPin(lockIfConfigured: false);
     await _watchCompanyAccess();
 
     await prefs.setBool(_loggedInKey, true);
@@ -549,6 +628,9 @@ class AuthSessionModel extends ChangeNotifier {
       await FirebaseAuth.instance.signOut();
     }
     _isAuthenticated = false;
+    _isPinConfigured = false;
+    _isSessionLocked = false;
+    _pinStorageError = null;
     await _companySubscription?.cancel();
     _companySubscription = null;
     _subscriptionPollTimer?.cancel();
@@ -666,6 +748,8 @@ class ShopaFlowApp extends StatelessWidget {
       child: Consumer<ThemeModel>(
         builder: (context, themeModel, _) => MaterialApp(
           debugShowCheckedModeBanner: false,
+          builder: (context, child) =>
+              SessionPinGate(child: child ?? const SizedBox.shrink()),
           theme: ThemeData(
             useMaterial3: true,
             colorScheme: ColorScheme.fromSeed(
@@ -674,6 +758,318 @@ class ShopaFlowApp extends StatelessWidget {
             ),
           ),
           home: const SplashScreen(),
+        ),
+      ),
+    );
+  }
+}
+
+class SessionPinGate extends StatefulWidget {
+  const SessionPinGate({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<SessionPinGate> createState() => _SessionPinGateState();
+}
+
+class _SessionPinGateState extends State<SessionPinGate>
+    with WidgetsBindingObserver {
+  static const _inactivityTimeout = Duration(minutes: 5);
+
+  AuthSessionModel? _auth;
+  Timer? _inactivityTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextAuth = context.read<AuthSessionModel>();
+    if (_auth == nextAuth) return;
+    _auth?.removeListener(_onAuthChanged);
+    _auth = nextAuth..addListener(_onAuthChanged);
+    _onAuthChanged();
+  }
+
+  void _onAuthChanged() {
+    final auth = _auth;
+    if (auth == null ||
+        !auth.isAuthenticated ||
+        !auth.isPinConfigured ||
+        auth.isSessionLocked) {
+      _inactivityTimer?.cancel();
+      _inactivityTimer = null;
+      return;
+    }
+    _resetInactivityTimer();
+  }
+
+  void _resetInactivityTimer() {
+    _inactivityTimer?.cancel();
+    final auth = _auth;
+    if (auth == null ||
+        !auth.isAuthenticated ||
+        !auth.isPinConfigured ||
+        auth.isSessionLocked) {
+      return;
+    }
+    _inactivityTimer = Timer(
+      _inactivityTimeout,
+      () => _auth?.lockSession(),
+    );
+  }
+
+  void _recordActivity() => _resetInactivityTimer();
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _auth?.lockSession();
+    } else if (state == AppLifecycleState.resumed) {
+      _resetInactivityTimer();
+    }
+  }
+
+  Future<void> _signOutWithPassword({required bool resetPin}) async {
+    final auth = _auth;
+    if (auth == null) return;
+    try {
+      if (resetPin) {
+        await auth.resetPinAndLogout();
+      } else {
+        await auth.logout();
+      }
+      if (!mounted) return;
+      Navigator.of(context).pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const AuthGateScreen()),
+        (_) => false,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Unable to sign out securely: $error')),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _auth?.removeListener(_onAuthChanged);
+    _inactivityTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final auth = context.watch<AuthSessionModel>();
+    final showPinScreen =
+        auth.isAuthenticated && (!auth.isPinConfigured || auth.isSessionLocked);
+    return Listener(
+      onPointerDown: (_) => _recordActivity(),
+      child: Focus(
+        onKeyEvent: (_, __) {
+          _recordActivity();
+          return KeyEventResult.ignored;
+        },
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            widget.child,
+            if (showPinScreen)
+              Positioned.fill(
+                child: Material(
+                  color: Theme.of(context).scaffoldBackgroundColor,
+                  child: SafeArea(
+                    child: _SessionPinOverlay(
+                      auth: auth,
+                      onSignOut: (resetPin) =>
+                          _signOutWithPassword(resetPin: resetPin),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SessionPinOverlay extends StatefulWidget {
+  const _SessionPinOverlay({
+    required this.auth,
+    required this.onSignOut,
+  });
+
+  final AuthSessionModel auth;
+  final ValueChanged<bool> onSignOut;
+
+  @override
+  State<_SessionPinOverlay> createState() => _SessionPinOverlayState();
+}
+
+class _SessionPinOverlayState extends State<_SessionPinOverlay> {
+  final _pinController = TextEditingController();
+  String? _pendingPin;
+  String? _error;
+  bool _busy = false;
+
+  bool get _settingUp => !widget.auth.isPinConfigured;
+
+  @override
+  void dispose() {
+    _pinController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_busy) return;
+    final pin = _pinController.text;
+    if (!RegExp(r'^\d{4}$').hasMatch(pin)) {
+      setState(() => _error = 'Enter exactly four digits.');
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      if (_settingUp) {
+        if (_pendingPin == null) {
+          setState(() {
+            _pendingPin = pin;
+            _pinController.clear();
+          });
+          return;
+        }
+        if (_pendingPin != pin) {
+          setState(() {
+            _pendingPin = null;
+            _pinController.clear();
+            _error = 'PINs do not match. Start again.';
+          });
+          return;
+        }
+        await widget.auth.configureSessionPin(pin);
+        if (!mounted) return;
+      } else {
+        final result = await widget.auth.unlockSession(pin);
+        if (!mounted) return;
+        if (result.status == PinAttemptStatus.rejected) {
+          setState(() => _error = 'Incorrect PIN. Try again.');
+        } else if (result.status == PinAttemptStatus.lockedOut) {
+          final seconds = result.retryAfter?.inSeconds ?? 30;
+          setState(() =>
+              _error = 'Too many attempts. Try again in $seconds seconds.');
+        }
+      }
+      _pinController.clear();
+    } catch (error) {
+      if (mounted) {
+        setState(() => _error = 'PIN could not be verified or saved: $error');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final auth = widget.auth;
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 380),
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    _settingUp ? Icons.security : Icons.lock_outline,
+                    size: 44,
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    _settingUp ? 'Protect this session' : 'Enter your PIN',
+                    style: Theme.of(context).textTheme.headlineSmall,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    _settingUp
+                        ? 'Create a 4-digit PIN. You will need it when reopening the app or after 5 minutes of inactivity.'
+                        : 'Signed in as ${auth.ownerName.isNotEmpty ? auth.ownerName : auth.email}.',
+                    textAlign: TextAlign.center,
+                  ),
+                  if (_settingUp && _pendingPin != null) ...[
+                    const SizedBox(height: 8),
+                    const Text('Enter the PIN again to confirm.'),
+                  ],
+                  const SizedBox(height: 20),
+                  TextField(
+                    controller: _pinController,
+                    autofocus: true,
+                    obscureText: true,
+                    keyboardType: TextInputType.number,
+                    maxLength: 4,
+                    onSubmitted: (_) => _submit(),
+                    decoration: const InputDecoration(
+                      labelText: '4-digit PIN',
+                      border: OutlineInputBorder(),
+                      counterText: '',
+                    ),
+                  ),
+                  if (auth.pinStorageError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      auth.pinStorageError!,
+                      style: const TextStyle(color: Colors.red),
+                      textAlign: TextAlign.center,
+                    ),
+                    TextButton(
+                      onPressed: auth.refreshSessionPinStatus,
+                      child: const Text('Retry secure storage'),
+                    ),
+                  ],
+                  if (_error != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      _error!,
+                      style: const TextStyle(color: Colors.red),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: _busy ? null : _submit,
+                      child: Text(_busy
+                          ? 'Please wait...'
+                          : _settingUp
+                              ? (_pendingPin == null ? 'Continue' : 'Save PIN')
+                              : 'Unlock'),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _busy ? null : () => widget.onSignOut(true),
+                    child: const Text('Forgot PIN? Sign out and use password'),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -2261,11 +2657,11 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _runAutomaticSync();
+      _runAutomaticSync(forcePull: true);
     }
   }
 
-  Future<void> _runAutomaticSync() async {
+  Future<void> _runAutomaticSync({bool forcePull = false}) async {
     if (_syncInProgress || !mounted) return;
     final auth = context.read<AuthSessionModel>();
     if (!auth.isAuthenticated) return;
@@ -2280,6 +2676,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         companyId: auth.companyId,
         storeId: auth.storeId,
         userId: auth.userId,
+        minimumInterval: forcePull ? null : const Duration(minutes: 5),
       );
     } catch (_) {
       // Changes remain queued and will be retried by the periodic sync.
@@ -2546,7 +2943,22 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
   BusinessModeModel get _businessMode => context.read<BusinessModeModel>();
   bool get _isButchery => _businessMode.isButchery;
-  double get _quantityStep => _isButchery ? 0.25 : 1.0;
+  String? _unitForProduct(Map<String, dynamic> product) {
+    final unit = product['unit_of_measure']?.toString().trim();
+    if (unit != null && unit.isNotEmpty) return unit;
+    return _isButchery ? 'kg' : null;
+  }
+
+  bool _usesFractionalQuantity(Map<String, dynamic> product) =>
+      usesFractionalQuantity(
+        isWeightBusiness: _isButchery,
+        unitOfMeasure: product['unit_of_measure']?.toString(),
+      );
+
+  double _quantityStepFor(Map<String, dynamic> product) => quantityStep(
+        isWeightBusiness: _isButchery,
+        unitOfMeasure: product['unit_of_measure']?.toString(),
+      );
 
   Future<bool> _printReceipt(
       Map<String, dynamic> sale, List<Map<String, dynamic>> items) async {
@@ -2587,7 +2999,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                   pw.Text('Date: ${sale['sale_date']}'),
                   pw.Divider(),
                   ...items.map((item) => pw.Text(
-                      '${item['quantity']} x ${item['name'] ?? item['product_id']} @ ${item['unit_price']}')),
+                      '${item['quantity']} ${item['unit_of_measure'] ?? ''} x ${item['name'] ?? item['product_id']} @ ${item['unit_price']}')),
                   pw.Divider(),
                   pw.Text('Total: ${sale['total_amount']}',
                       style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
@@ -2655,10 +3067,11 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   double get totalUSD => _cartNotifier.value
       .fold(0.0, (s, i) => s + asDouble(i['price']) * asDouble(i['qty']));
 
-  Future<double?> _showKgInputDialog({
+  Future<double?> _showQuantityInputDialog({
     required String productName,
-    required double maxKg,
-    double? initialKg,
+    required double maxQuantity,
+    required String unit,
+    double? initialQuantity,
     String actionLabel = 'Add',
   }) async {
     FocusManager.instance.primaryFocus?.unfocus();
@@ -2666,10 +3079,11 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     if (!mounted) return null;
     return showDialog<double>(
       context: context,
-      builder: (_) => ButcheryWeightDialog(
+      builder: (_) => FractionalQuantityDialog(
         productName: productName,
-        maxKg: maxKg,
-        initialKg: initialKg,
+        maxQuantity: maxQuantity,
+        unit: unit,
+        initialQuantity: initialQuantity,
         actionLabel: actionLabel,
       ),
     );
@@ -2699,12 +3113,14 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
           };
         }
       }
-      double qtyToAdd = _quantityStep;
-      if (_isButchery) {
-        final entered = await _showKgInputDialog(
+      final step = _quantityStepFor(p);
+      double qtyToAdd = step;
+      if (_usesFractionalQuantity(p) && stock > 0) {
+        final entered = await _showQuantityInputDialog(
           productName: p['name']?.toString() ?? 'Item',
-          maxKg: stock,
-          initialKg: stock < _quantityStep ? stock : _quantityStep,
+          maxQuantity: stock,
+          unit: _unitForProduct(p) ?? 'unit',
+          initialQuantity: stock < step ? stock : step,
           actionLabel: 'Add',
         );
         if (entered == null) return;
@@ -2716,21 +3132,27 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         'name': p['name'],
         'price': p['price'],
         'qty': qtyToAdd,
-        'stock': stock
+        'stock': stock,
+        'unit_of_measure': p['unit_of_measure'],
+        'quantity_step': step,
+        'is_fractional': _usesFractionalQuantity(p),
+        'unit_label': _unitForProduct(p),
       });
     } else {
-      double qtyIncrement = _quantityStep;
-      if (_isButchery) {
+      final step = asDouble(newCart[idx]['quantity_step']);
+      double qtyIncrement = step > 0 ? step : _quantityStepFor(p);
+      if (_usesFractionalQuantity(p)) {
         final currentQty = asDouble(newCart[idx]['qty']);
         final remaining = stock - currentQty;
         if (remaining <= 0.000001) {
           _snack('Max stock reached');
           return;
         }
-        final entered = await _showKgInputDialog(
+        final entered = await _showQuantityInputDialog(
           productName: p['name']?.toString() ?? 'Item',
-          maxKg: remaining,
-          initialKg: remaining < _quantityStep ? remaining : _quantityStep,
+          maxQuantity: remaining,
+          unit: _unitForProduct(p) ?? 'unit',
+          initialQuantity: remaining < qtyIncrement ? remaining : qtyIncrement,
           actionLabel: 'Add',
         );
         if (entered == null) return;
@@ -2748,17 +3170,18 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     setState(() => _showCart = true);
   }
 
-  Future<void> _setButcheryQty(int index) async {
-    if (!_isButchery) return;
+  Future<void> _setFractionalQty(int index) async {
     final newCart = List<Map<String, dynamic>>.from(_cartNotifier.value);
     if (index >= newCart.length) return;
     final item = newCart[index];
+    if (item['is_fractional'] != true) return;
     final stock = asDouble(item['stock']);
     final currentQty = asDouble(item['qty']);
-    final entered = await _showKgInputDialog(
+    final entered = await _showQuantityInputDialog(
       productName: item['name']?.toString() ?? 'Item',
-      maxKg: stock,
-      initialKg: currentQty,
+      maxQuantity: stock,
+      unit: item['unit_label']?.toString() ?? 'unit',
+      initialQuantity: currentQty,
       actionLabel: 'Set',
     );
     if (entered == null) return;
@@ -2772,7 +3195,6 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     if (index >= newCart.length) return;
     final item = newCart[index];
     final newQty = asDouble(item['qty']) + delta;
-    final stock = asDouble(item['stock']);
     if (newQty <= 0.000001) {
       newCart.removeAt(index);
     } else {
@@ -2908,6 +3330,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                 'product_id': c['id'],
                 'quantity': c['qty'],
                 'unit_price': c['price'],
+                'unit_of_measure': c['unit_of_measure'] ?? c['unit_label'],
                 'total_price': asDouble(c['price']) * asDouble(c['qty'])
               }))
           .toList();
@@ -2919,6 +3342,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                 'name': c['name'],
                 'quantity': c['qty'],
                 'unit_price': c['price'],
+                'unit_of_measure': c['unit_of_measure'] ?? c['unit_label'],
                 'total_price': asDouble(c['price']) * asDouble(c['qty'])
               }))
           .toList();
@@ -3084,6 +3508,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
             final stock = asDouble(p['stock_quantity'] ?? 0);
             final minStock = asDouble(p['min_stock_level'] ?? 5);
             final low = stock < minStock;
+            final unit = _unitForProduct(p);
             return Card(
               elevation: 1,
               margin: const EdgeInsets.only(bottom: 8),
@@ -3096,7 +3521,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                 title: Text(p['name'] ?? '',
                     style: const TextStyle(fontWeight: FontWeight.w600)),
                 subtitle: Text(
-                    'Stock: ${formatQuantityDisplay(stock, isWeight: _isButchery)} • ${p['category'] ?? 'No Cat'}',
+                    'Stock: ${formatDecimal(stock)}${unit == null ? '' : ' $unit'} • ${p['category'] ?? 'No Cat'}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis),
                 trailing: Wrap(
@@ -3104,9 +3529,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
-                      _isButchery
-                          ? '\$${asDouble(p['price']).toStringAsFixed(2)}/kg'
-                          : '\$${asDouble(p['price']).toStringAsFixed(2)}',
+                      '\$${asDouble(p['price']).toStringAsFixed(2)}${unit == null ? '' : '/$unit'}',
                       style: TextStyle(
                           color: Theme.of(context).colorScheme.primary,
                           fontWeight: FontWeight.bold,
@@ -3145,6 +3568,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       itemBuilder: (_, i) {
         final p = data[i];
         final stock = asDouble(p['stock_quantity'] ?? 0);
+        final unit = _unitForProduct(p);
         final outOfStock = stock <= 0;
         return Card(
           clipBehavior: Clip.antiAlias,
@@ -3176,9 +3600,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                           style: const TextStyle(fontWeight: FontWeight.w600)),
                       const SizedBox(height: 4),
                       Text(
-                        _isButchery
-                            ? '\$${asDouble(p['price']).toStringAsFixed(2)}/kg • Stock: ${formatQuantityDisplay(stock, isWeight: true)}'
-                            : '\$${asDouble(p['price']).toStringAsFixed(2)} • Stock: ${formatQuantityDisplay(stock, isWeight: false)}',
+                        '\$${asDouble(p['price']).toStringAsFixed(2)}${unit == null ? '' : '/$unit'} • Stock: ${formatDecimal(stock)}${unit == null ? '' : ' $unit'}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -3239,6 +3661,11 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     final qty = asDouble(item['qty']);
     final price = (item['price'] as num?)?.toDouble() ?? 0.0;
     final itemId = item['id'];
+    final unit = item['unit_label']?.toString();
+    final step = asDouble(item['quantity_step']) > 0
+        ? asDouble(item['quantity_step'])
+        : 1.0;
+    final isFractional = item['is_fractional'] == true;
     return Card(
       key: ValueKey('$itemId-$qty'),
       margin: const EdgeInsets.only(bottom: 8),
@@ -3267,9 +3694,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                       style: const TextStyle(fontWeight: FontWeight.w600)),
                   const SizedBox(height: 2),
                   Text(
-                    _isButchery
-                        ? '\$${price.toStringAsFixed(2)} per kg'
-                        : '\$${price.toStringAsFixed(2)} each',
+                    '\$${price.toStringAsFixed(2)} per ${unit ?? 'each'}',
                     style: const TextStyle(fontSize: 12, color: Colors.black54),
                   ),
                 ],
@@ -3284,7 +3709,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   IconButton(
-                    onPressed: () => _changeQty(index, -_quantityStep),
+                    onPressed: () => _changeQty(index, -step),
                     icon: const Icon(Icons.remove_circle_outline, size: 20),
                     constraints:
                         const BoxConstraints(minWidth: 32, minHeight: 32),
@@ -3293,16 +3718,19 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8),
                     child: InkWell(
-                      onTap: _isButchery ? () => _setButcheryQty(index) : null,
+                      onTap:
+                          isFractional ? () => _setFractionalQty(index) : null,
                       borderRadius: BorderRadius.circular(6),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
                             horizontal: 6, vertical: 4),
                         child: Text(
-                          formatQuantityDisplay(qty, isWeight: _isButchery),
+                          unit == null
+                              ? formatDecimal(qty)
+                              : '${formatDecimal(qty)} $unit',
                           style: TextStyle(
                             fontWeight: FontWeight.bold,
-                            decoration: _isButchery
+                            decoration: isFractional
                                 ? TextDecoration.underline
                                 : TextDecoration.none,
                           ),
@@ -3311,7 +3739,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                     ),
                   ),
                   IconButton(
-                    onPressed: () => _changeQty(index, _quantityStep),
+                    onPressed: () => _changeQty(index, step),
                     icon: const Icon(Icons.add_circle_outline, size: 20),
                     constraints:
                         const BoxConstraints(minWidth: 32, minHeight: 32),
@@ -3516,52 +3944,55 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   }
 }
 
-class ButcheryWeightDialog extends StatefulWidget {
+class FractionalQuantityDialog extends StatefulWidget {
   final String productName;
-  final double maxKg;
-  final double? initialKg;
+  final double maxQuantity;
+  final String unit;
+  final double? initialQuantity;
   final String actionLabel;
 
-  const ButcheryWeightDialog({
+  const FractionalQuantityDialog({
     super.key,
     required this.productName,
-    required this.maxKg,
-    this.initialKg,
+    required this.maxQuantity,
+    required this.unit,
+    this.initialQuantity,
     required this.actionLabel,
   });
 
   @override
-  State<ButcheryWeightDialog> createState() => _ButcheryWeightDialogState();
+  State<FractionalQuantityDialog> createState() =>
+      _FractionalQuantityDialogState();
 }
 
-class _ButcheryWeightDialogState extends State<ButcheryWeightDialog> {
-  late String _weightText;
+class _FractionalQuantityDialogState extends State<FractionalQuantityDialog> {
+  late String _quantityText;
   String? _error;
 
   @override
   void initState() {
     super.initState();
-    _weightText = widget.initialKg != null
-        ? formatDecimal(widget.initialKg!, decimals: 3)
+    _quantityText = widget.initialQuantity != null
+        ? formatDecimal(widget.initialQuantity!, decimals: 3)
         : '';
   }
 
-  double? _parseKgInput() {
-    return double.tryParse(_weightText.trim().replaceAll(',', '.'));
+  double? _parseQuantityInput() {
+    return double.tryParse(_quantityText.trim().replaceAll(',', '.'));
   }
 
   void _appendInput(String token) {
     setState(() {
       _error = null;
       if (token == '.') {
-        if (_weightText.contains('.')) return;
-        _weightText = _weightText.isEmpty ? '0.' : '$_weightText.';
+        if (_quantityText.contains('.')) return;
+        _quantityText = _quantityText.isEmpty ? '0.' : '$_quantityText.';
         return;
       }
-      if (_weightText == '0') {
-        _weightText = token;
+      if (_quantityText == '0') {
+        _quantityText = token;
       } else {
-        _weightText = '$_weightText$token';
+        _quantityText = '$_quantityText$token';
       }
     });
   }
@@ -3569,34 +4000,34 @@ class _ButcheryWeightDialogState extends State<ButcheryWeightDialog> {
   void _backspace() {
     setState(() {
       _error = null;
-      if (_weightText.isNotEmpty) {
-        _weightText = _weightText.substring(0, _weightText.length - 1);
+      if (_quantityText.isNotEmpty) {
+        _quantityText = _quantityText.substring(0, _quantityText.length - 1);
       }
     });
   }
 
   void _clearInput() {
     setState(() {
-      _weightText = '';
+      _quantityText = '';
       _error = null;
     });
   }
 
-  void _submit([double? selectedKg]) {
+  void _submit([double? selectedQuantity]) {
     if (!mounted) return;
-    if (selectedKg != null) {
-      Navigator.pop(context, selectedKg);
+    if (selectedQuantity != null) {
+      Navigator.pop(context, selectedQuantity);
       return;
     }
 
-    final parsed = _parseKgInput();
+    final parsed = _parseQuantityInput();
     if (parsed == null || parsed <= 0) {
-      setState(() => _error = 'Enter a valid kg amount');
+      setState(() => _error = 'Enter a valid quantity');
       return;
     }
-    if (parsed > widget.maxKg + 0.000001) {
+    if (parsed > widget.maxQuantity + 0.000001) {
       setState(() => _error =
-          'Cannot exceed available stock (${formatDecimal(widget.maxKg, decimals: 3)} kg)');
+          'Cannot exceed available stock (${formatDecimal(widget.maxQuantity, decimals: 3)} ${widget.unit})');
       return;
     }
     Navigator.pop(context, parsed);
@@ -3604,9 +4035,10 @@ class _ButcheryWeightDialogState extends State<ButcheryWeightDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final displayText = _weightText.trim().isEmpty ? '0' : _weightText.trim();
+    final displayText =
+        _quantityText.trim().isEmpty ? '0' : _quantityText.trim();
     return AlertDialog(
-      title: Text('${widget.actionLabel} Weight'),
+      title: Text('${widget.actionLabel} Quantity'),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 360),
         child: Column(
@@ -3616,7 +4048,8 @@ class _ButcheryWeightDialogState extends State<ButcheryWeightDialog> {
             Text(widget.productName,
                 style: const TextStyle(fontWeight: FontWeight.w600)),
             const SizedBox(height: 8),
-            Text('Available: ${formatDecimal(widget.maxKg, decimals: 3)} kg'),
+            Text(
+                'Available: ${formatDecimal(widget.maxQuantity, decimals: 3)} ${widget.unit}'),
             const SizedBox(height: 12),
             Container(
               width: double.infinity,
@@ -3626,7 +4059,7 @@ class _ButcheryWeightDialogState extends State<ButcheryWeightDialog> {
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Text(
-                '$displayText kg',
+                '$displayText ${widget.unit}',
                 textAlign: TextAlign.right,
                 style: Theme.of(context)
                     .textTheme
@@ -3640,14 +4073,16 @@ class _ButcheryWeightDialogState extends State<ButcheryWeightDialog> {
               runSpacing: 8,
               children: [0.25, 0.5, 0.75, 1.0, 2.0].map((q) {
                 return ActionChip(
-                  label: Text('${formatDecimal(q, decimals: 2)} kg'),
-                  onPressed:
-                      q > widget.maxKg + 0.000001 ? null : () => _submit(q),
+                  label:
+                      Text('${formatDecimal(q, decimals: 2)} ${widget.unit}'),
+                  onPressed: q > widget.maxQuantity + 0.000001
+                      ? null
+                      : () => _submit(q),
                 );
               }).toList(),
             ),
             const SizedBox(height: 12),
-            _WeightKeypad(
+            _QuantityKeypad(
               onDigit: _appendInput,
               onBackspace: _backspace,
               onClear: _clearInput,
@@ -3670,12 +4105,12 @@ class _ButcheryWeightDialogState extends State<ButcheryWeightDialog> {
   }
 }
 
-class _WeightKeypad extends StatelessWidget {
+class _QuantityKeypad extends StatelessWidget {
   final ValueChanged<String> onDigit;
   final VoidCallback onBackspace;
   final VoidCallback onClear;
 
-  const _WeightKeypad({
+  const _QuantityKeypad({
     required this.onDigit,
     required this.onBackspace,
     required this.onClear,
@@ -3737,6 +4172,94 @@ class _WeightKeypad extends StatelessWidget {
 }
 
 // ================== SETTINGS ==================
+class ChangeSessionPinDialog extends StatefulWidget {
+  const ChangeSessionPinDialog({super.key});
+
+  @override
+  State<ChangeSessionPinDialog> createState() => _ChangeSessionPinDialogState();
+}
+
+class _ChangeSessionPinDialogState extends State<ChangeSessionPinDialog> {
+  final _formKey = GlobalKey<FormState>();
+  final _currentPin = TextEditingController();
+  final _newPin = TextEditingController();
+  final _confirmPin = TextEditingController();
+
+  @override
+  void dispose() {
+    _currentPin.dispose();
+    _newPin.dispose();
+    _confirmPin.dispose();
+    super.dispose();
+  }
+
+  String? _validatePin(String? value) {
+    return value != null && RegExp(r'^\d{4}$').hasMatch(value)
+        ? null
+        : 'Enter exactly four digits.';
+  }
+
+  void _submit() {
+    if (!_formKey.currentState!.validate()) return;
+    if (_newPin.text != _confirmPin.text) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('New PINs do not match.')),
+      );
+      return;
+    }
+    Navigator.pop(context, {
+      'current': _currentPin.text,
+      'new': _newPin.text,
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Change session PIN'),
+      content: Form(
+        key: _formKey,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextFormField(
+              controller: _currentPin,
+              obscureText: true,
+              keyboardType: TextInputType.number,
+              maxLength: 4,
+              validator: _validatePin,
+              decoration: const InputDecoration(labelText: 'Current PIN'),
+            ),
+            TextFormField(
+              controller: _newPin,
+              obscureText: true,
+              keyboardType: TextInputType.number,
+              maxLength: 4,
+              validator: _validatePin,
+              decoration: const InputDecoration(labelText: 'New PIN'),
+            ),
+            TextFormField(
+              controller: _confirmPin,
+              obscureText: true,
+              keyboardType: TextInputType.number,
+              maxLength: 4,
+              validator: _validatePin,
+              decoration: const InputDecoration(labelText: 'Confirm new PIN'),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _submit, child: const Text('Update PIN')),
+      ],
+    );
+  }
+}
+
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
   @override
@@ -3801,6 +4324,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
         .showSnackBar(const SnackBar(content: Text('Rate updated')));
+  }
+
+  Future<void> _changeSessionPin() async {
+    final auth = context.read<AuthSessionModel>();
+    final values = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (_) => const ChangeSessionPinDialog(),
+    );
+    if (values == null || !mounted) return;
+
+    try {
+      final result = await auth.changeSessionPin(
+        currentPin: values['current']!,
+        newPin: values['new']!,
+      );
+      if (!mounted) return;
+      final message = switch (result.status) {
+        PinAttemptStatus.accepted => 'Session PIN updated.',
+        PinAttemptStatus.rejected => 'Current PIN is incorrect.',
+        PinAttemptStatus.lockedOut =>
+          'Too many attempts. Wait 30 seconds and try again.',
+      };
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Unable to update session PIN: $error')),
+      );
+    }
   }
 
   Future<void> _changeBusinessMode(BusinessMode mode) async {
@@ -3891,6 +4444,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const Text('Settings',
                 style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
             const SizedBox(height: 16),
+            _section('Session Security', [
+              const Text(
+                  'A PIN protects the signed-in session on this device.'),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: _changeSessionPin,
+                icon: const Icon(Icons.password),
+                label: const Text('Change session PIN'),
+              ),
+            ]),
+            const SizedBox(height: 16),
             _section('Printer Settings', [
               ElevatedButton.icon(
                 icon: const Icon(Icons.print),
@@ -3914,6 +4478,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const Text('Settings',
               style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
           const SizedBox(height: 16),
+          _section('Session Security', [
+            const Text(
+                'The app locks when it goes to the background or is inactive for 5 minutes.'),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: _changeSessionPin,
+              icon: const Icon(Icons.password),
+              label: const Text('Change session PIN'),
+            ),
+          ]),
+          const SizedBox(height: 24),
           _section('Store Information', [
             TextField(
                 controller: _nameCtrl,
@@ -4090,6 +4665,7 @@ class _AddProductDialogState extends State<AddProductDialog> {
   final _barcode = TextEditingController();
   final _category = TextEditingController();
   final _sku = TextEditingController();
+  final _unitOfMeasure = TextEditingController();
   String? _selectedCategory;
   bool _addingCategory = false;
 
@@ -4107,6 +4683,7 @@ class _AddProductDialogState extends State<AddProductDialog> {
       _barcode.text = p['barcode'] ?? '';
       _selectedCategory = p['category']?.toString().trim();
       _sku.text = p['sku'] ?? '';
+      _unitOfMeasure.text = p['unit_of_measure']?.toString() ?? '';
     }
   }
 
@@ -4121,6 +4698,7 @@ class _AddProductDialogState extends State<AddProductDialog> {
     _barcode.dispose();
     _category.dispose();
     _sku.dispose();
+    _unitOfMeasure.dispose();
     super.dispose();
   }
 
@@ -4139,6 +4717,7 @@ class _AddProductDialogState extends State<AddProductDialog> {
       'barcode': _barcode.text.trim(),
       'category': category,
       'sku': _sku.text.trim(),
+      'unit_of_measure': _unitOfMeasure.text.trim(),
     });
   }
 
@@ -4196,8 +4775,12 @@ class _AddProductDialogState extends State<AddProductDialog> {
                                 decimal: true),
                             decoration: InputDecoration(
                                 labelText: widget.product == null
-                                    ? (isButchery ? 'Opening stock (kg)' : 'Opening stock')
-                                    : (isButchery ? 'Stock on hand (kg)' : 'Stock on hand'),
+                                    ? (isButchery
+                                        ? 'Opening stock (kg)'
+                                        : 'Opening stock')
+                                    : (isButchery
+                                        ? 'Stock on hand (kg)'
+                                        : 'Stock on hand'),
                                 helperText: widget.product == null
                                     ? null
                                     : 'Use Receive stock to record deliveries.'),
@@ -4264,6 +4847,12 @@ class _AddProductDialogState extends State<AddProductDialog> {
                       decoration: const InputDecoration(
                           labelText: 'SKU (Optional)',
                           hintText: 'Leave blank if not available')),
+                  const SizedBox(height: 8),
+                  TextFormField(
+                      controller: _unitOfMeasure,
+                      decoration: const InputDecoration(
+                          labelText: 'Unit of measure (Optional)',
+                          hintText: 'e.g. box, bottle, kg')),
                 ])))),
         actions: [
           TextButton(
@@ -4341,9 +4930,7 @@ class _RestockProductDialogState extends State<RestockProductDialog> {
                 ),
                 validator: (value) {
                   final quantity = double.tryParse(value ?? '');
-                  if (quantity == null ||
-                      !quantity.isFinite ||
-                      quantity <= 0) {
+                  if (quantity == null || !quantity.isFinite || quantity <= 0) {
                     return 'Enter a quantity greater than zero.';
                   }
                   return null;
@@ -4605,6 +5192,7 @@ class _ProductsScreenState extends State<ProductsScreen> {
         companyId: auth.companyId,
         storeId: auth.storeId,
         userId: auth.userId,
+        minimumInterval: const Duration(minutes: 5),
       );
       await _loadProducts();
     } catch (_) {
@@ -4699,6 +5287,10 @@ class _ProductsScreenState extends State<ProductsScreen> {
             'barcode': productData['barcode'],
             'category': productData['category'],
             'sku': productData['sku'],
+            'unit_of_measure':
+                (productData['unit_of_measure'] as String).isEmpty
+                    ? null
+                    : productData['unit_of_measure'],
           });
           if (mounted)
             ScaffoldMessenger.of(context)
@@ -4715,6 +5307,10 @@ class _ProductsScreenState extends State<ProductsScreen> {
             'barcode': productData['barcode'],
             'category': productData['category'],
             'sku': productData['sku'],
+            'unit_of_measure':
+                (productData['unit_of_measure'] as String).isEmpty
+                    ? null
+                    : productData['unit_of_measure'],
           });
           if (mounted)
             ScaffoldMessenger.of(context)
@@ -4835,7 +5431,8 @@ class _ProductsScreenState extends State<ProductsScreen> {
           'Min Stock',
           'Barcode',
           'Category',
-          'SKU'
+          'SKU',
+          'Unit of Measure',
         ]
       ];
       for (final p in products) {
@@ -4848,7 +5445,8 @@ class _ProductsScreenState extends State<ProductsScreen> {
           p['min_stock_level'] ?? 5,
           p['barcode'] ?? '',
           p['category'] ?? '',
-          p['sku'] ?? ''
+          p['sku'] ?? '',
+          p['unit_of_measure'] ?? '',
         ]);
       }
       String csvString = const ListToCsvConverter().convert(csvData);
@@ -4885,7 +5483,7 @@ class _ProductsScreenState extends State<ProductsScreen> {
               Text('CSV Format:'),
               SizedBox(height: 8),
               Text(
-                  'Columns: Name, Description, Price, Cost, Stock, Min Stock, Barcode, Category, SKU',
+                  'Columns: Name, Description, Price, Cost, Stock, Min Stock, Barcode, Category, SKU, Unit of Measure',
                   style: TextStyle(fontFamily: 'monospace', fontSize: 12)),
             ])),
         actions: [
@@ -4918,9 +5516,21 @@ class _ProductsScreenState extends State<ProductsScreen> {
           'Min Stock',
           'Barcode',
           'Category',
-          'SKU'
+          'SKU',
+          'Unit of Measure',
         ],
-        ['Sample 1', 'Desc 1', 10.99, 5.50, 100, 10, '123', 'Cat A', 'S1'],
+        [
+          'Sample 1',
+          'Desc 1',
+          10.99,
+          5.50,
+          100,
+          10,
+          '123',
+          'Cat A',
+          'S1',
+          'box'
+        ],
       ];
       String csvString = const ListToCsvConverter().convert(sampleData);
       final dir = await getApplicationDocumentsDirectory();
@@ -4992,6 +5602,7 @@ class _ProductsScreenState extends State<ProductsScreen> {
       final barcodeIndex = column('barcode', fallback: 6);
       final categoryIndex = column('category', fallback: 7);
       final skuIndex = column('sku', fallback: 8);
+      final unitIndex = column('unit of measure', fallback: 9);
       final dataRows = csvTable
           .skip(1)
           .where((row) =>
@@ -5027,6 +5638,8 @@ class _ProductsScreenState extends State<ProductsScreen> {
             'barcode': barcodeValue.isEmpty ? null : barcodeValue,
             'category': category,
             'sku': skuValue.isEmpty ? null : skuValue,
+            'unit_of_measure':
+                valueAt(unitIndex).isEmpty ? null : valueAt(unitIndex),
           });
           imported++;
         } catch (e) {
@@ -5124,6 +5737,13 @@ class _ProductsScreenState extends State<ProductsScreen> {
                           final stock = asDouble(p['stock_quantity'] ?? 0);
                           final minStock = asDouble(p['min_stock_level'] ?? 5);
                           final low = stock < minStock;
+                          final productUnit =
+                              p['unit_of_measure']?.toString().trim();
+                          final stockUnit = productUnit?.isNotEmpty == true
+                              ? productUnit!
+                              : isButchery
+                                  ? 'kg'
+                                  : null;
                           return Card(
                             margin: const EdgeInsets.symmetric(
                                 horizontal: 16, vertical: 8),
@@ -5140,7 +5760,7 @@ class _ProductsScreenState extends State<ProductsScreen> {
                                       '?')),
                               title: Text(p['name']?.toString() ?? ''),
                               subtitle: Text(
-                                  'Stock: ${formatQuantityDisplay(stock, isWeight: isButchery)} • ${p['category'] ?? 'No Cat'}',
+                                  'Stock: ${formatDecimal(stock)}${stockUnit == null ? '' : ' $stockUnit'} • ${p['category'] ?? 'No Cat'}',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis),
                               trailing: Wrap(spacing: 8, children: [
@@ -5464,7 +6084,7 @@ class _ReportsScreenState extends State<ReportsScreen>
                       title:
                           Text(item['product_name']?.toString() ?? 'Unknown'),
                       subtitle: Text(
-                          'Qty: ${formatQuantityDisplay(asDouble(item['quantity']), isWeight: isButchery)} @ \$${asDouble(item['unit_price']).toStringAsFixed(2)}'),
+                          'Qty: ${formatDecimal(asDouble(item['quantity']))}${(item['unit_of_measure']?.toString().isNotEmpty ?? false) ? ' ${item['unit_of_measure']}' : isButchery ? ' kg' : ''} @ \$${asDouble(item['unit_price']).toStringAsFixed(2)}'),
                       trailing: Text(
                           '\$${(item['total_price'] as num).toStringAsFixed(2)}'),
                     );

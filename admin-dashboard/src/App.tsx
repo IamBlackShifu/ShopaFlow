@@ -23,6 +23,8 @@ import {
   query,
   runTransaction,
   serverTimestamp,
+  orderBy,
+  Timestamp,
   setDoc,
   updateDoc,
   writeBatch,
@@ -47,11 +49,14 @@ import {
   Store,
   Users,
   Files,
+  History,
+  Activity,
   Upload,
   Pencil,
   Trash2,
   ArrowLeftRight,
   PackagePlus,
+  Download,
 } from 'lucide-react';
 import { auth, db, firebaseConfig } from './firebase';
 import { DocumentsPage, type CommercialDocument } from './DocumentsPage';
@@ -111,6 +116,7 @@ type ProductRow = {
   cost?: number;
   barcode?: string;
   sku?: string;
+  unit_of_measure?: string;
   version?: number;
   created_at?: FirestoreDate;
   updated_at?: FirestoreDate;
@@ -640,6 +646,66 @@ function dueState(company: CompanyRow, now = new Date()) {
   return { due, days, tone: 'upcoming' as const, label: `Due in ${days} days` };
 }
 
+type PlatformAuditAction =
+  | 'subscription_activated'
+  | 'subscription_paused'
+  | 'payment_recorded'
+  | 'tenant_archived'
+  | 'tenant_restored'
+  | 'mobile_download_updated';
+
+type PlatformAuditRow = {
+  id: string;
+  action: PlatformAuditAction;
+  actor_email: string;
+  company_id: string | null;
+  company_name: string;
+  summary: string;
+  created_at?: FirestoreDate;
+};
+
+type TenantHealthRow = {
+  id: string;
+  company_id: string;
+  store_id: string;
+  last_attempt_at?: FirestoreDate;
+  status: 'healthy' | 'pending' | 'attention';
+  pending_count: number;
+  failed_count: number;
+};
+
+type PlatformPaymentRow = {
+  id: string;
+  company_id: string;
+  company_name: string;
+  amount: number;
+  currency: string;
+  payment_reference: string;
+  period_started_at: FirestoreDate;
+  next_payment_due_at: FirestoreDate;
+  recorded_at: FirestoreDate;
+  recorded_by_email: string;
+};
+
+function addPlatformAudit(
+  batch: ReturnType<typeof writeBatch>,
+  user: User,
+  action: PlatformAuditAction,
+  company: CompanyRow | null,
+  summary: string,
+) {
+  const auditRef = doc(collection(db, 'platform_audit_logs'));
+  batch.set(auditRef, {
+    action,
+    actor_uid: user.uid,
+    actor_email: user.email || '',
+    company_id: company?.id || null,
+    company_name: company?.name || '',
+    summary,
+    created_at: serverTimestamp(),
+  });
+}
+
 function SuperAdminApp({ user }: { user: User }) {
   const [companies, setCompanies] = useState<CompanyRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -647,7 +713,20 @@ function SuperAdminApp({ user }: { user: User }) {
   const [error, setError] = useState('');
   const [queryText, setQueryText] = useState('');
   const [filter, setFilter] = useState<'all' | SubscriptionStatus | 'archived'>('all');
-  const [view, setView] = useState<'shops' | 'calendar' | 'download'>('shops');
+  const [view, setView] = useState<'shops' | 'calendar' | 'payments' | 'health' | 'audit' | 'download'>('shops');
+  const [auditRows, setAuditRows] = useState<PlatformAuditRow[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState('');
+  const [auditActionFilter, setAuditActionFilter] = useState('all');
+  const [auditCompanyFilter, setAuditCompanyFilter] = useState('all');
+  const [healthRows, setHealthRows] = useState<TenantHealthRow[]>([]);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [healthError, setHealthError] = useState('');
+  const [paymentHistoryRows, setPaymentHistoryRows] = useState<PlatformPaymentRow[]>([]);
+  const [paymentHistoryLoading, setPaymentHistoryLoading] = useState(false);
+  const [paymentHistoryError, setPaymentHistoryError] = useState('');
+  const [paymentHistoryCompanyFilter, setPaymentHistoryCompanyFilter] = useState('all');
+  const [paymentHistorySearch, setPaymentHistorySearch] = useState('');
   const [paymentCompany, setPaymentCompany] = useState<CompanyRow | null>(null);
   const [paymentAmount, setPaymentAmount] = useState('');
   const [paymentCurrency, setPaymentCurrency] = useState('USD');
@@ -666,7 +745,72 @@ function SuperAdminApp({ user }: { user: User }) {
     }
   }
 
+  async function loadAuditLogs() {
+    setAuditLoading(true);
+    setAuditError('');
+    try {
+      const snapshot = await getDocs(query(
+        collection(db, 'platform_audit_logs'),
+        orderBy('created_at', 'desc'),
+        limit(100),
+      ));
+      setAuditRows(snapshot.docs.map((item) => ({
+        ...item.data(),
+        id: item.id,
+      } as PlatformAuditRow)));
+    } catch (err) {
+      setAuditError(friendlyError(err, 'Unable to load platform audit history.'));
+    } finally {
+      setAuditLoading(false);
+    }
+  }
+
+  async function loadTenantHealth() {
+    setHealthLoading(true);
+    setHealthError('');
+    try {
+      const snapshot = await getDocs(query(
+        collection(db, 'platform_tenant_health'),
+        orderBy('last_attempt_at', 'desc'),
+        limit(200),
+      ));
+      setHealthRows(snapshot.docs.map((item) => ({
+        ...item.data(),
+        id: item.id,
+      } as TenantHealthRow)));
+    } catch (err) {
+      setHealthError(friendlyError(err, 'Unable to load tenant sync reports.'));
+    } finally {
+      setHealthLoading(false);
+    }
+  }
+
+  async function loadPaymentHistory() {
+    setPaymentHistoryLoading(true);
+    setPaymentHistoryError('');
+    try {
+      const snapshot = await getDocs(query(
+        collection(db, 'platform_payment_records'),
+        orderBy('recorded_at', 'desc'),
+        limit(100),
+      ));
+      setPaymentHistoryRows(snapshot.docs.map((item) => ({
+        ...item.data(),
+        id: item.id,
+      } as PlatformPaymentRow)));
+    } catch (err) {
+      setPaymentHistoryError(friendlyError(err, 'Unable to load payment history.'));
+    } finally {
+      setPaymentHistoryLoading(false);
+    }
+  }
+
   useEffect(() => { loadCompanies(); }, []);
+  useEffect(() => {
+    if (view === 'audit') loadAuditLogs();
+    if (view === 'health') loadTenantHealth();
+    if (view === 'payments') loadPaymentHistory();
+  }, [view]);
 
   const statusOf = (company: CompanyRow): SubscriptionStatus => company.subscription_status === 'active' && company.operating_status === 'active' ? 'active' : 'pending';
   const activeCount = companies.filter((company) => !company.archived_at && statusOf(company) === 'active').length;
@@ -681,19 +825,46 @@ function SuperAdminApp({ user }: { user: User }) {
     const haystack = `${company.name || ''} ${company.id} ${company.plan || ''}`.toLowerCase();
     return matchesFilter && haystack.includes(queryText.trim().toLowerCase());
   });
+  const reportedCompanyIds = new Set(healthRows.map((row) => row.company_id));
+  const companiesWithoutReports = healthRows.length < 200
+    ? companies.filter((company) => !reportedCompanyIds.has(company.id))
+    : [];
+  const matchingAuditRows = auditRows.filter((row) =>
+    (auditActionFilter === 'all' || row.action === auditActionFilter) &&
+    (auditCompanyFilter === 'all' || row.company_id === auditCompanyFilter));
+  const normalizedPaymentSearch = paymentHistorySearch.trim().toLowerCase();
+  const matchingPaymentRows = paymentHistoryRows.filter((row) => {
+    const matchesCompany = paymentHistoryCompanyFilter === 'all' ||
+      row.company_id === paymentHistoryCompanyFilter;
+    const haystack = `${row.company_name} ${row.company_id} ${row.payment_reference}`.toLowerCase();
+    return matchesCompany && haystack.includes(normalizedPaymentSearch);
+  });
+  const legacyPaymentSummaries = companies.filter((company) =>
+    Number(company.payment_count || 0) > 0 ||
+    Boolean(company.last_payment_at) ||
+    Number(company.last_payment_amount || 0) > 0);
 
   async function setCompanyAccess(company: CompanyRow, active: boolean) {
     if (company.archived_at) return;
     setBusyId(company.id);
     setError('');
     try {
-      await updateDoc(doc(db, 'companies', company.id), {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'companies', company.id), {
         subscription_status: active ? 'active' : 'pending',
         operating_status: active ? 'active' : 'paused',
         suspension_reason: active ? '' : 'Subscription payment pending',
         subscription_updated_at: new Date().toISOString(),
         subscription_updated_by: user.uid,
       });
+      addPlatformAudit(
+        batch,
+        user,
+        active ? 'subscription_activated' : 'subscription_paused',
+        company,
+        active ? 'Activated tenant subscription access.' : 'Paused tenant subscription access.',
+      );
+      await batch.commit();
       setCompanies((current) => current.map((item) => item.id === company.id ? {
         ...item,
         subscription_status: active ? 'active' : 'pending',
@@ -741,7 +912,23 @@ function SuperAdminApp({ user }: { user: User }) {
     setBusyId(paymentCompany.id);
     setError('');
     try {
-      await updateDoc(doc(db, 'companies', paymentCompany.id), changes);
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'companies', paymentCompany.id), changes);
+      batch.set(doc(collection(db, 'platform_payment_records')), {
+        company_id: paymentCompany.id,
+        company_name: paymentCompany.name || 'Unnamed shop',
+        amount,
+        currency: paymentCurrency,
+        payment_reference: paymentReference.trim(),
+        period_started_at: Timestamp.fromDate(anchor),
+        next_payment_due_at: Timestamp.fromDate(nextDue),
+        recorded_at: serverTimestamp(),
+        recorded_by_uid: user.uid,
+        recorded_by_email: user.email || '',
+      });
+      addPlatformAudit(batch, user, 'payment_recorded', paymentCompany,
+        'Recorded a subscription payment and activated tenant access.');
+      await batch.commit();
       setCompanies((current) => current.map((company) => company.id === paymentCompany.id ? { ...company, ...changes } : company));
       setPaymentCompany(null);
       setPaymentAmount('');
@@ -771,7 +958,11 @@ function SuperAdminApp({ user }: { user: User }) {
         subscription_updated_at: now,
         subscription_updated_by: user.uid,
       };
-      await updateDoc(doc(db, 'companies', company.id), changes);
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'companies', company.id), changes);
+      addPlatformAudit(batch, user, 'tenant_archived', company,
+        'Archived tenant access; tenant data was retained.');
+      await batch.commit();
       setCompanies((current) => current.map((item) => item.id === company.id ? { ...item, ...changes } : item));
     } catch (err) {
       setError(friendlyError(err, 'Unable to archive this shop.'));
@@ -796,7 +987,11 @@ function SuperAdminApp({ user }: { user: User }) {
         subscription_updated_at: now,
         subscription_updated_by: user.uid,
       };
-      await updateDoc(doc(db, 'companies', company.id), changes);
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'companies', company.id), changes);
+      addPlatformAudit(batch, user, 'tenant_restored', company,
+        'Restored tenant record in paused state.');
+      await batch.commit();
       setCompanies((current) => current.map((item) => item.id === company.id ? { ...item, ...changes } : item));
     } catch (err) {
       setError(friendlyError(err, 'Unable to restore this shop.'));
@@ -812,6 +1007,9 @@ function SuperAdminApp({ user }: { user: User }) {
         <nav className="super-nav">
           <button className={view === 'shops' ? 'active' : ''} onClick={() => setView('shops')}><Building2 size={18} /> Shop access</button>
           <button className={view === 'calendar' ? 'active' : ''} onClick={() => setView('calendar')}><CalendarDays size={18} /> Payment calendar</button>
+          <button className={view === 'payments' ? 'active' : ''} onClick={() => setView('payments')}><CircleDollarSign size={18} /> Payment history</button>
+          <button className={view === 'health' ? 'active' : ''} onClick={() => setView('health')}><Activity size={18} /> Sync health</button>
+          <button className={view === 'audit' ? 'active' : ''} onClick={() => setView('audit')}><History size={18} /> Audit history</button>
           <button className={view === 'download' ? 'active' : ''} onClick={() => setView('download')}><Files size={18} /> App download</button>
         </nav>
         <div className="aside-user"><span>{user.email}</span><strong>Super admin</strong></div>
@@ -819,11 +1017,11 @@ function SuperAdminApp({ user }: { user: User }) {
       </aside>
       <main className="super-main">
         <header className="super-header">
-          <div><p className="eyebrow">Platform control centre</p><h1>{view === 'shops' ? 'Subscription access' : view === 'calendar' ? 'Payment calendar' : 'App download link'}</h1><p>{view === 'shops' ? 'Activate paid shops or pause access when a subscription is outstanding.' : view === 'calendar' ? 'A lightweight 30-day payment schedule anchored to each shop signup date.' : 'Manage the public Android download link without redeploying the dashboard.'}</p></div>
-          {view !== 'download' && <button className="secondary" onClick={loadCompanies} disabled={loading}><RefreshCw size={16} /> {loading ? 'Refreshing...' : 'Refresh'}</button>}
+          <div><p className="eyebrow">Platform control centre</p><h1>{view === 'shops' ? 'Subscription access' : view === 'calendar' ? 'Payment calendar' : view === 'payments' ? 'Payment history' : view === 'health' ? 'Tenant sync health' : view === 'audit' ? 'Platform audit history' : 'App download link'}</h1><p>{view === 'shops' ? 'Activate paid shops or pause access when a subscription is outstanding.' : view === 'calendar' ? 'A lightweight 30-day payment schedule anchored to each shop signup date.' : view === 'payments' ? 'Review recorded subscription payments and tenant-level legacy summaries.' : view === 'health' ? 'Compact, on-demand store sync reports; no live polling or tenant-data scans.' : view === 'audit' ? 'Recent super-admin changes, written atomically with the action they record.' : 'Manage the public Android download link without redeploying the dashboard.'}</p></div>
+          {view !== 'download' && <button className="secondary" onClick={() => view === 'audit' ? loadAuditLogs() : view === 'health' ? loadTenantHealth() : view === 'payments' ? loadPaymentHistory() : loadCompanies()} disabled={view === 'audit' ? auditLoading : view === 'health' ? healthLoading : view === 'payments' ? paymentHistoryLoading : loading}><RefreshCw size={16} /> {(view === 'audit' ? auditLoading : view === 'health' ? healthLoading : view === 'payments' ? paymentHistoryLoading : loading) ? 'Refreshing...' : 'Refresh'}</button>}
         </header>
         {error && <div className="banner error"><AlertTriangle size={16} />{error}</div>}
-        {view !== 'download' && <section className="super-metrics">
+        {(view === 'shops' || view === 'calendar') && <section className="super-metrics">
           <div><span>Total shops</span><strong>{companies.length - archivedCount}</strong><small>Active tenant records</small></div>
           <div className="success"><span>Operating</span><strong>{activeCount}</strong><small>Subscription active</small></div>
           <div className="warning"><span>Due within 7 days</span><strong>{dueSoonCount}</strong><small>Including payments due today</small></div>
@@ -862,7 +1060,90 @@ function SuperAdminApp({ user }: { user: User }) {
             {loading && <div className="empty">Loading payment schedule...</div>}
           </div>
         </section>}
+        {view === 'payments' && <section className="platform-payments">
+          <div className="directory-head">
+            <div><h2>Recorded payments</h2><p>Latest 100 ledger entries. Refresh or reopen this view to load current records.</p></div>
+            <div className="directory-tools">
+              <label className="search-box"><Search size={16} /><input aria-label="Search payments" value={paymentHistorySearch} onChange={(event) => setPaymentHistorySearch(event.target.value)} placeholder="Search tenant or reference" /></label>
+              <select aria-label="Filter payments by tenant" value={paymentHistoryCompanyFilter} onChange={(event) => setPaymentHistoryCompanyFilter(event.target.value)}><option value="all">All tenants</option>{companies.map((company) => <option value={company.id} key={company.id}>{company.name || company.id}</option>)}</select>
+            </div>
+          </div>
+          {paymentHistoryError && <div className="banner error"><AlertTriangle size={16} />{paymentHistoryError}</div>}
+          <div className="platform-payment-list">
+            <div className="platform-payment-head"><span>Recorded</span><span>Tenant</span><span>Amount</span><span>Reference</span><span>Covered period</span><span>Recorded by</span></div>
+            {matchingPaymentRows.map((row) => {
+              const recordedAt = asDate(row.recorded_at);
+              return <article className="platform-payment-row" key={row.id}>
+                <span>{recordedAt ? recordedAt.toLocaleString() : '—'}</span>
+                <span className="payment-tenant"><strong>{row.company_name}</strong><small>{row.company_id}</small></span>
+                <strong>{row.currency} {row.amount.toFixed(2)}</strong>
+                <span>{row.payment_reference || '—'}</span>
+                <span>{formatShortDate(row.period_started_at)} – {formatShortDate(row.next_payment_due_at)}</span>
+                <span>{row.recorded_by_email || 'Platform admin'}</span>
+              </article>;
+            })}
+            {!paymentHistoryLoading && paymentHistoryRows.length > 0 && matchingPaymentRows.length === 0 && <div className="empty">No payment records match these filters.</div>}
+            {!paymentHistoryLoading && paymentHistoryRows.length === 0 && <div className="empty">No new payment ledger entries yet. Payments recorded from now on will appear here.</div>}
+            {paymentHistoryLoading && <div className="empty">Loading recent payment records...</div>}
+          </div>
+          {legacyPaymentSummaries.length > 0 && <div className="payment-legacy">
+            <div><h3>Existing tenant payment summaries</h3><p>These are the latest values already stored on each tenant; they are not a complete transaction history.</p></div>
+            <div className="payment-legacy-list">
+              {legacyPaymentSummaries.map((company) => <article className="payment-legacy-row" key={company.id}>
+                <span><strong>{company.name || 'Unnamed shop'}</strong><small>{company.id}</small></span>
+                <span>{Number(company.payment_count || 0)} payment{Number(company.payment_count || 0) === 1 ? '' : 's'} recorded</span>
+                <span>{company.billing_currency || '—'} {Number(company.last_payment_amount || 0).toFixed(2)}</span>
+                <span>Last payment: {formatShortDate(company.last_payment_at)}</span>
+                <span>Reference: {company.payment_reference || '—'}</span>
+              </article>)}
+            </div>
+          </div>}
+        </section>}
         {view === 'download' && <MobileDownloadSettings user={user} />}
+        {view === 'audit' && <section className="platform-audit">
+          <div className="directory-head"><div><h2>Recent administrator actions</h2><p>Showing the latest 100 entries. Entries are append-only and never contain payment references.</p></div><div className="directory-tools"><select aria-label="Filter audit actions" value={auditActionFilter} onChange={(event) => setAuditActionFilter(event.target.value)}><option value="all">All actions</option><option value="subscription_activated">Subscription activated</option><option value="subscription_paused">Subscription paused</option><option value="payment_recorded">Payment recorded</option><option value="tenant_archived">Tenant archived</option><option value="tenant_restored">Tenant restored</option><option value="mobile_download_updated">Download link updated</option></select><select aria-label="Filter audit tenants" value={auditCompanyFilter} onChange={(event) => setAuditCompanyFilter(event.target.value)}><option value="all">All tenants</option><option value="">Platform-wide</option>{companies.map((company) => <option value={company.id} key={company.id}>{company.name || company.id}</option>)}</select></div></div>
+          {auditError && <div className="banner error"><AlertTriangle size={16} />{auditError}</div>}
+          <div className="platform-audit-list">
+            {matchingAuditRows.map((row) => <article className="platform-audit-row" key={row.id}>
+              <span className="platform-audit-icon"><History size={17} /></span>
+              <div><strong>{row.summary}</strong><span>{row.company_name || 'Platform-wide'}{row.company_id ? ` · ${row.company_id}` : ''}</span></div>
+              <div><span>{row.actor_email || row.actor_uid}</span><small>{formatShortDate(row.created_at)}</small></div>
+            </article>)}
+            {!auditLoading && auditRows.length === 0 && <div className="empty">No administrator actions have been recorded yet.</div>}
+            {!auditLoading && auditRows.length > 0 && matchingAuditRows.length === 0 && <div className="empty">No recent actions match these filters.</div>}
+            {auditLoading && <div className="empty">Loading recent audit entries...</div>}
+          </div>
+        </section>}
+        {view === 'health' && <section className="tenant-health">
+          <div className="directory-head"><div><h2>Store sync reports</h2><p>One compact summary per store, updated no more than every 15 minutes per app installation. Reports appear after the updated POS is online.</p></div></div>
+          {healthError && <div className="banner error"><AlertTriangle size={16} />{healthError}</div>}
+          <div className="tenant-health-list">
+            {healthRows.map((row) => {
+              const company = companies.find((item) => item.id === row.company_id);
+              const lastAttempt = asDate(row.last_attempt_at);
+              const stale = !lastAttempt || Date.now() - lastAttempt.getTime() > 24 * 60 * 60 * 1000;
+              const status = stale ? 'stale' : row.status;
+              const label = status === 'attention' ? 'Needs attention' : status === 'pending' ? 'Uploads pending' : status === 'stale' ? 'No recent report' : 'Healthy';
+              return <article className="tenant-health-row" key={row.id}>
+                <div className={`health-dot ${status}`} />
+                <div className="health-identity"><strong>{company?.name || 'Unknown tenant'}</strong><span>{row.store_id} · {row.company_id}</span></div>
+                <span className={`health-status ${status}`}>{label}</span>
+                <div className="health-counts"><span>{row.pending_count} pending</span><small>{row.failed_count} failed in last report</small></div>
+                <small className="health-time">{lastAttempt ? lastAttempt.toLocaleString() : 'No timestamp'}</small>
+              </article>;
+            })}
+            {companiesWithoutReports.map((company) => <article className="tenant-health-row" key={`no-report-${company.id}`}>
+              <div className="health-dot stale" />
+              <div className="health-identity"><strong>{company.name || 'Unnamed tenant'}</strong><span>{company.id}</span></div>
+              <span className="health-status stale">No report yet</span>
+              <div className="health-counts"><span>Waiting for a store report</span><small>Requires a newer POS client to report health</small></div>
+              <small className="health-time">Not reported</small>
+            </article>)}
+            {healthRows.length === 200 && <div className="stock-flow-notice">Showing the latest 200 store reports. Older stores may not appear in this view.</div>}
+            {!healthLoading && healthRows.length === 0 && companiesWithoutReports.length === 0 && <div className="empty">No store sync reports yet. Reports will appear after POS clients update and sync online.</div>}
+            {healthLoading && <div className="empty">Loading store sync reports...</div>}
+          </div>
+        </section>}
       </main>
       {paymentCompany && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPaymentCompany(null); }}>
         <form className="payment-dialog" onSubmit={recordPayment}>
@@ -915,11 +1196,15 @@ function MobileDownloadSettings({ user }: { user: User }) {
     setError('');
     setNotice('');
     try {
-      await setDoc(doc(db, 'app_config', 'mobile_download'), {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'app_config', 'mobile_download'), {
         download_url: validatedUrl,
         updated_at: serverTimestamp(),
         updated_by: user.uid,
       });
+      addPlatformAudit(batch, user, 'mobile_download_updated', null,
+        'Updated the public Android app download link.');
+      await batch.commit();
       setDownloadUrl(validatedUrl);
       setNotice('The public Android download link has been updated.');
     } catch (err) {
@@ -1108,6 +1393,33 @@ function money(value: number) {
   return `$${value.toFixed(2)}`;
 }
 
+function csvCell(value: unknown) {
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+  let text = value == null ? '' : String(value);
+  if (/^[\t\r ]*[=+\-@]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function downloadCsv(filename: string, headers: string[], rows: unknown[][]) {
+  const contents = [headers, ...rows]
+    .map((row) => row.map(csvCell).join(','))
+    .join('\r\n');
+  const blob = new Blob(['\uFEFF', contents], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function filenamePart(value: string) {
+  return value.trim().replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '') || 'all';
+}
+
 function SalesPage({ stores, products, sales, saleItems }: { stores: StoreRow[]; products: ProductRow[]; sales: SaleRow[]; saleItems: SaleItemRow[] }) {
   const [startDate, setStartDate] = useState(todayIsoDate());
   const [endDate, setEndDate] = useState(todayIsoDate());
@@ -1229,6 +1541,11 @@ function SalesPage({ stores, products, sales, saleItems }: { stores: StoreRow[];
             <h2>Items Sold</h2>
             <p>Grouped by product for the selected filters.</p>
           </div>
+          <button className="secondary" type="button" disabled={!soldItems.length} onClick={() => downloadCsv(
+            `sales-items_${startDate}_to_${endDate}_${filenamePart(storeId)}.csv`,
+            ['Product', 'Category', 'Quantity', 'Revenue', 'Unit Cost', 'Profit'],
+            soldItems.map((item) => [item.productName, item.category, item.quantity, item.revenue, item.cost, item.profit]),
+          )}><Download size={16} /> Export items CSV</button>
         </div>
         <DataTable
           empty="No sold items found for this filter."
@@ -1250,6 +1567,17 @@ function SalesPage({ stores, products, sales, saleItems }: { stores: StoreRow[];
             <h2>Transactions</h2>
             <p>Receipts included in the selected period.</p>
           </div>
+          <button className="secondary" type="button" disabled={!filteredSales.length} onClick={() => downloadCsv(
+            `sales-transactions_${startDate}_to_${endDate}_${filenamePart(storeId)}.csv`,
+            ['Receipt', 'Date', 'Store', 'Payment Method', 'Total'],
+            filteredSales.map((sale) => [
+              sale.receipt_number || sale.id,
+              parseSaleDate(sale.sale_date)?.toISOString() || '',
+              stores.find((store) => store.id === sale.store_id)?.name || sale.store_id || '',
+              sale.payment_method || '',
+              Number(sale.total_amount ?? 0),
+            ]),
+          )}><Download size={16} /> Export transactions CSV</button>
         </div>
         <DataTable
           empty="No transactions found for this filter."
@@ -1465,6 +1793,11 @@ function StockFlowPage({ companyId, stores, products }: { companyId: string; sto
             <h2>Daily product balances</h2>
             <p>Opening + increased − decreased = closing for recorded movement activity.</p>
           </div>
+          <button className="secondary" type="button" disabled={loading || !reportRows.length} onClick={() => downloadCsv(
+            `stock-flow_${reportDate}_${filenamePart(storeId)}.csv`,
+            ['Date', 'Product', 'Store', 'Opening', 'Increased', 'Decreased', 'Closing', 'Net Movement'],
+            reportRows.map((item) => [reportDate, item.name, item.storeName, item.opening, item.increased, item.decreased, item.closing, item.net]),
+          )}><Download size={16} /> Export balances CSV</button>
         </div>
         {loading ? <div className="empty">Loading stock movement records...</div> : (
           <DataTable
@@ -1488,6 +1821,11 @@ function StockFlowPage({ companyId, stores, products }: { companyId: string; sto
             <h2>Stock audit trail</h2>
             <p>Admin stock changes with the previous quantity, new quantity, reason, and user.</p>
           </div>
+          <button className="secondary" type="button" disabled={loading || !auditRows.length} onClick={() => downloadCsv(
+            `stock-audit_${reportDate}_${filenamePart(storeId)}.csv`,
+            ['When', 'Product', 'Store', 'Action', 'Before', 'Change', 'After', 'Reason', 'Changed By'],
+            auditRows,
+          )}><Download size={16} /> Export audit CSV</button>
         </div>
         <div className="stock-flow-notice">
           Audit entries are append-only. They begin when this feature is deployed; earlier stock edits cannot be reconstructed.
@@ -1600,9 +1938,9 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
   const [restockReason, setRestockReason] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [storeFilter, setStoreFilter] = useState('all');
-  const [draft, setDraft] = useState({ name: '', category: '', newCategory: '', storeId: stores[0]?.id || '', price: '', cost: '', stock: '', minStock: '5' });
+  const [draft, setDraft] = useState({ name: '', category: '', newCategory: '', storeId: stores[0]?.id || '', price: '', cost: '', stock: '', minStock: '5', unitOfMeasure: '' });
   const [editingId, setEditingId] = useState('');
-  const [editDraft, setEditDraft] = useState({ name: '', category: '', storeId: '', price: '', cost: '', stock: '', minStock: '', barcode: '', sku: '' });
+  const [editDraft, setEditDraft] = useState({ name: '', category: '', storeId: '', price: '', cost: '', stock: '', minStock: '', barcode: '', sku: '', unitOfMeasure: '' });
   const categoryNames = useMemo(() => Array.from(new Set([...categories.map((item) => item.name || ''), ...products.map((item) => item.category || '')].map((item) => item.trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b)), [categories, products]);
   const visibleProducts = products.filter((item) =>
     (storeFilter === 'all' || item.store_id === storeFilter) &&
@@ -1645,6 +1983,7 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
         cost: Number(draft.cost || 0),
         stock_quantity: stock,
         min_stock_level: Number(draft.minStock || 0),
+        unit_of_measure: draft.unitOfMeasure.trim() || null,
         created_at: now,
         updated_at: now,
         sync_status: 'pending',
@@ -1670,7 +2009,7 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
         batch.set(doc(db, 'companies', companyId, 'inventory_audit_logs', records.auditId), records.audit);
       }
       await batch.commit();
-      setDraft({ name: '', category: categoryName, newCategory: '', storeId: draft.storeId, price: '', cost: '', stock: '', minStock: '5' });
+      setDraft({ name: '', category: categoryName, newCategory: '', storeId: draft.storeId, price: '', cost: '', stock: '', minStock: '5', unitOfMeasure: '' });
       setMessage('Product added.');
       setShowForm(false);
       onChanged();
@@ -1693,6 +2032,7 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
       minStock: String(item.min_stock_level ?? 0),
       barcode: item.barcode || '',
       sku: item.sku || '',
+      unitOfMeasure: item.unit_of_measure || '',
     });
   }
 
@@ -1745,6 +2085,7 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
           min_stock_level: Number(editDraft.minStock || 0),
           barcode: editDraft.barcode.trim() || null,
           sku: editDraft.sku.trim() || null,
+          unit_of_measure: editDraft.unitOfMeasure.trim() || null,
           updated_at: now,
           sync_status: 'pending',
           version: latestVersion + 1,
@@ -1958,6 +2299,7 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
       const barcodeIndex = csvColumn(header, ['Barcode'], 6);
       const categoryIndex = csvColumn(header, ['Category'], 7);
       const skuIndex = csvColumn(header, ['SKU'], 8);
+      const unitIndex = csvColumn(header, ['Unit of Measure', 'Unit']);
       const dataRows = table.slice(1).filter((row) => row.some((value) => value.trim()));
       if (!dataRows.length) throw new Error('No product rows were found.');
 
@@ -1983,6 +2325,7 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
           const category = valueAt(categoryIndex);
           const barcode = valueAt(barcodeIndex);
           const sku = valueAt(skuIndex);
+          const unitOfMeasure = valueAt(unitIndex);
           if (category) {
             const categoryId = await stableId('cat', `${companyId}:${category}`);
             batch.set(doc(db, 'companies', companyId, 'categories', categoryId), {
@@ -2016,6 +2359,9 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
             barcode: barcode || null,
             category,
             sku: sku || null,
+            unit_of_measure: unitIndex < 0
+              ? existing?.unit_of_measure ?? null
+              : unitOfMeasure || null,
             created_at: existing?.created_at || now,
             updated_at: now,
             sync_status: 'pending',
@@ -2081,6 +2427,7 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
         <label>Cost<input type="number" min="0" step="0.01" value={draft.cost} onChange={(event) => setDraft({ ...draft, cost: event.target.value })} /></label>
         <label>Opening stock<input type="number" min="0" step="any" value={draft.stock} onChange={(event) => setDraft({ ...draft, stock: event.target.value })} required /></label>
         <label>Minimum stock<input type="number" min="0" step="any" value={draft.minStock} onChange={(event) => setDraft({ ...draft, minStock: event.target.value })} required /></label>
+        <label>Unit of measure (optional)<input value={draft.unitOfMeasure} onChange={(event) => setDraft({ ...draft, unitOfMeasure: event.target.value })} placeholder="box, bottle, kg" /></label>
         <button className="primary" disabled={busy || !draft.storeId}>{busy ? 'Saving...' : 'Save product'}</button>
       </form>}
       {message && <div className={`banner ${message === 'Product added.' || message === 'Product updated.' || message === 'Product deleted.' || message.startsWith('Restocked ') || message.startsWith('CSV imported:') || message.endsWith(' products deleted.') ? 'notice' : 'error'}`}>{message}</div>}
@@ -2090,6 +2437,23 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
           <option value="all">All stores</option>
           {stores.map((store) => <option key={store.id} value={store.id}>{store.name || store.id}</option>)}
         </select>
+        <button className="secondary" type="button" disabled={!visibleProducts.length} onClick={() => downloadCsv(
+          `products_${filenamePart(storeFilter)}.csv`,
+          ['Product', 'Store', 'Category', 'Description', 'Barcode', 'SKU', 'Unit of Measure', 'Stock', 'Minimum Stock', 'Cost', 'Price'],
+          visibleProducts.map((item) => [
+            item.name || item.id,
+            stores.find((store) => store.id === item.store_id)?.name || item.store_id || '',
+            item.category || '',
+            item.description || '',
+            item.barcode || '',
+            item.sku || '',
+            item.unit_of_measure || '',
+            Number(item.stock_quantity ?? 0),
+            Number(item.min_stock_level ?? 0),
+            Number(item.cost ?? 0),
+            Number(item.price ?? 0),
+          ]),
+        )}><Download size={16} /> Export products CSV</button>
         {canEdit && <label className="secondary import-button">
           <Upload size={16} /> {importing ? 'Importing...' : 'Import CSV'}
           <input type="file" accept=".csv,text/csv" onChange={importCsv} disabled={importing} />
@@ -2109,7 +2473,10 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
         {visibleProducts.map((item) => editingId === item.id ? (
           <div className="table-row inventory-edit-row" key={item.id} style={{ gridTemplateColumns: inventoryColumns }}>
             <span />
-            <input value={editDraft.name} onChange={(event) => setEditDraft({ ...editDraft, name: event.target.value })} aria-label="Product name" />
+            <span className="inventory-edit-product-fields">
+              <input value={editDraft.name} onChange={(event) => setEditDraft({ ...editDraft, name: event.target.value })} aria-label="Product name" />
+              <input value={editDraft.unitOfMeasure} onChange={(event) => setEditDraft({ ...editDraft, unitOfMeasure: event.target.value })} aria-label="Unit of measure" placeholder="Unit of measure" />
+            </span>
             <span>{stores.find((store) => store.id === item.store_id)?.name || item.store_id || 'Unassigned'}</span>
             <select value={editDraft.category} onChange={(event) => setEditDraft({ ...editDraft, category: event.target.value })}>
               <option value="">Uncategorised</option>
@@ -2133,7 +2500,7 @@ function Inventory({ companyId, userId, userEmail, stores, products, categories,
             <span>{item.name || item.id}</span>
             <span>{stores.find((store) => store.id === item.store_id)?.name || item.store_id || 'Unassigned'}</span>
             <span>{item.category || 'Uncategorised'}</span>
-            <span>{String(item.stock_quantity ?? 0)}</span>
+            <span>{String(item.stock_quantity ?? 0)}{item.unit_of_measure ? ` ${item.unit_of_measure}` : ''}</span>
             <span>${Number(item.cost ?? 0).toFixed(2)}</span>
             <span>${Number(item.price ?? 0).toFixed(2)}</span>
             <div className="row-actions">

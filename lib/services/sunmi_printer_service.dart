@@ -2,7 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:sunmi_printer_plus/sunmi_printer_plus.dart';
 import 'printer_service_interface.dart';
 
-class SunmiPrinterService extends ChangeNotifier implements PrinterServiceInterface {
+class SunmiPrinterService extends ChangeNotifier
+    implements PrinterServiceInterface {
   @override
   PrinterType get printerType => PrinterType.sunmi;
 
@@ -25,8 +26,8 @@ class SunmiPrinterService extends ChangeNotifier implements PrinterServiceInterf
     try {
       final bool? result = await SunmiPrinter.bindingPrinter();
       _isConnected = result ?? false;
-      _connectionStatus = _isConnected 
-          ? 'Sunmi printer available' 
+      _connectionStatus = _isConnected
+          ? 'Sunmi printer available'
           : 'Not a Sunmi device or printer unavailable';
       notifyListeners();
       return _isConnected;
@@ -92,7 +93,8 @@ class SunmiPrinterService extends ChangeNotifier implements PrinterServiceInterf
 
       // Body
       await SunmiPrinter.setAlignment(SunmiPrintAlign.LEFT);
-      await SunmiPrinter.printText('Date: ${DateTime.now().toString().substring(0, 16)}');
+      await SunmiPrinter.printText(
+          'Date: ${DateTime.now().toString().substring(0, 16)}');
       await SunmiPrinter.printText('Printer: Sunmi Built-in');
       await SunmiPrinter.printText('Paper Size: ${_paperSize}mm');
       await SunmiPrinter.lineWrap(1);
@@ -157,20 +159,21 @@ class SunmiPrinterService extends ChangeNotifier implements PrinterServiceInterf
       await SunmiPrinter.bold();
       await SunmiPrinter.printText(storeName ?? 'ShopaFlow POS');
       await SunmiPrinter.resetBold();
-      
+
       if (storeAddress != null && storeAddress.isNotEmpty) {
         await SunmiPrinter.printText(storeAddress);
       }
-      
+
       await SunmiPrinter.bold();
       await SunmiPrinter.printText('Sales Receipt');
       await SunmiPrinter.resetBold();
       await SunmiPrinter.line();
-      
+
       // Receipt details
       await SunmiPrinter.setAlignment(SunmiPrintAlign.LEFT);
       await SunmiPrinter.printText('Receipt #: $receiptNumber');
-      await SunmiPrinter.printText('Date: ${saleDate.toString().substring(0, 16)}');
+      await SunmiPrinter.printText(
+          'Date: ${saleDate.toString().substring(0, 16)}');
       await SunmiPrinter.printText('Payment: $paymentMethod');
       await SunmiPrinter.line();
       await SunmiPrinter.lineWrap(1);
@@ -185,22 +188,34 @@ class SunmiPrinterService extends ChangeNotifier implements PrinterServiceInterf
       for (var item in items) {
         final name = (item['name'] ?? '').toString();
         final qtyValue = (item['quantity'] as num?)?.toDouble() ?? 1.0;
-        final qty = qtyValue == qtyValue.roundToDouble() ? qtyValue.toStringAsFixed(0) : qtyValue.toStringAsFixed(3).replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+        final qty = qtyValue == qtyValue.roundToDouble()
+            ? qtyValue.toStringAsFixed(0)
+            : qtyValue
+                .toStringAsFixed(3)
+                .replaceFirst(RegExp(r'0+$'), '')
+                .replaceFirst(RegExp(r'\.$'), '');
+        final unit = (item['unit_of_measure'] ?? '').toString().trim();
+        final quantityLabel = '$qty${unit.isEmpty ? '' : ' $unit'}';
         final price = '£${(item['total_price'] ?? 0.0).toStringAsFixed(2)}';
-        
+
         // Format as: Name (15 chars) Qty (4 chars) Price (13 chars right-aligned)
-        final namePart = name.length > 15 ? name.substring(0, 15) : name.padRight(15);
-        final qtyPart = qty.padLeft(4);
+        final namePart =
+            name.length > 15 ? name.substring(0, 15) : name.padRight(15);
+        final qtyPart = (quantityLabel.length > 7
+                ? quantityLabel.substring(0, 7)
+                : quantityLabel)
+            .padLeft(7);
         final pricePart = price.padLeft(13);
-        
+
         await SunmiPrinter.printText('$namePart$qtyPart$pricePart');
       }
 
       await SunmiPrinter.line();
-      
+
       // Total
       await SunmiPrinter.bold();
-      final totalText = 'TOTAL'.padRight(19) + '£${total.toStringAsFixed(2)}'.padLeft(13);
+      final totalText =
+          'TOTAL'.padRight(19) + '£${total.toStringAsFixed(2)}'.padLeft(13);
       await SunmiPrinter.printText(totalText);
       await SunmiPrinter.resetBold();
       await SunmiPrinter.lineWrap(1);

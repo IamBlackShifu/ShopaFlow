@@ -28,7 +28,7 @@ class InsufficientStockException implements Exception {
 
 class DatabaseService {
   static Database? _database;
-  static const int _dbVersion = 6;
+  static const int _dbVersion = 7;
   static const String defaultCompanyId = 'local-company';
   static const String defaultStoreId = 'local-store';
   static const String defaultRegisterId = 'local-register';
@@ -98,6 +98,7 @@ class DatabaseService {
         barcode TEXT,
         category TEXT,
         sku TEXT,
+        unit_of_measure TEXT,
         created_at TEXT,
         updated_at TEXT,
         created_by TEXT DEFAULT '$defaultUserId',
@@ -138,6 +139,7 @@ class DatabaseService {
         sale_sync_id TEXT,
         product_id INTEGER NOT NULL,
         product_sync_id TEXT,
+        unit_of_measure TEXT,
         quantity REAL NOT NULL,
         unit_price REAL NOT NULL,
         total_price REAL NOT NULL,
@@ -249,6 +251,10 @@ class DatabaseService {
       await _addSaleAuditColumns(db);
       await _addSaleActionColumns(db);
     }
+    if (oldVersion < 7) {
+      await _addColumnIfMissing(db, 'products', 'unit_of_measure', 'TEXT');
+      await _addColumnIfMissing(db, 'sale_items', 'unit_of_measure', 'TEXT');
+    }
   }
 
   Future<void> _onOpen(Database db) async {
@@ -256,8 +262,7 @@ class DatabaseService {
     await _addColumnIfMissing(db, 'companies', 'owner_user_id', 'TEXT');
     await _addColumnIfMissing(
         db, 'companies', 'operating_status', "TEXT NOT NULL DEFAULT 'paused'");
-    await _addColumnIfMissing(
-        db, 'companies', 'suspension_reason', 'TEXT');
+    await _addColumnIfMissing(db, 'companies', 'suspension_reason', 'TEXT');
     await _addColumnIfMissing(db, 'app_users', 'store_id', 'TEXT');
     await _addColumnIfMissing(db, 'app_users', 'register_id', 'TEXT');
     await _ensureDefaultTenant(db);
@@ -288,8 +293,8 @@ class DatabaseService {
   }
 
   Future<void> _addSaleAuditColumns(DatabaseExecutor db) async {
-    await _addColumnIfMissing(db, 'sales', 'sale_status',
-        "TEXT NOT NULL DEFAULT 'completed'");
+    await _addColumnIfMissing(
+        db, 'sales', 'sale_status', "TEXT NOT NULL DEFAULT 'completed'");
     await _addColumnIfMissing(
         db, 'sales', 'sale_type', "TEXT NOT NULL DEFAULT 'completed'");
     await _addColumnIfMissing(
@@ -303,13 +308,10 @@ class DatabaseService {
   }
 
   Future<void> _addSaleActionColumns(DatabaseExecutor db) async {
-    await _addColumnIfMissing(
-        db, 'sale_actions', 'performed_by', 'TEXT');
+    await _addColumnIfMissing(db, 'sale_actions', 'performed_by', 'TEXT');
     await _addColumnIfMissing(db, 'sale_actions', 'approved_by', 'TEXT');
-    await _addColumnIfMissing(
-        db, 'sale_actions', 'approval_reason', 'TEXT');
-    await _addColumnIfMissing(
-        db, 'sale_actions', 'action_status',
+    await _addColumnIfMissing(db, 'sale_actions', 'approval_reason', 'TEXT');
+    await _addColumnIfMissing(db, 'sale_actions', 'action_status',
         "TEXT NOT NULL DEFAULT 'approved'");
   }
 
@@ -1213,8 +1215,8 @@ class DatabaseService {
             localId: movementLocalId,
           );
         }
-        await _enqueueSyncChange(txn, 'product',
-            productSyncId, 'update', row.first,
+        await _enqueueSyncChange(
+            txn, 'product', productSyncId, 'update', row.first,
             localId: id);
       }
       return updated;
@@ -1279,8 +1281,7 @@ class DatabaseService {
     if (existingReceipt.isNotEmpty) {
       throw StateError('This receipt has already been recorded.');
     }
-    final totalAmount =
-        (sale['total_amount'] as num?)?.toDouble() ?? 0.0;
+    final totalAmount = (sale['total_amount'] as num?)?.toDouble() ?? 0.0;
     if (!totalAmount.isFinite) {
       throw ArgumentError('Sale total must be a finite number.');
     }
@@ -1312,7 +1313,7 @@ class DatabaseService {
         final productId = item['product_id'];
         final productRows = await txn.query(
           'products',
-          columns: ['sync_id', 'name', 'stock_quantity'],
+          columns: ['sync_id', 'name', 'stock_quantity', 'unit_of_measure'],
           where:
               'id = ? AND company_id = ? AND store_id = ? AND deleted_at IS NULL',
           whereArgs: [productId, _companyId, _storeId],
@@ -1330,6 +1331,7 @@ class DatabaseService {
         item['sale_id'] = saleId;
         item['sale_sync_id'] = sale['sync_id'];
         item['product_sync_id'] = productSyncId;
+        item['unit_of_measure'] ??= productRow['unit_of_measure'];
         item['created_at'] = now;
         item['sync_status'] = _pendingSync;
         item['version'] ??= 1;
@@ -1376,16 +1378,16 @@ class DatabaseService {
             ${allowNegative ? '' : 'AND stock_quantity + 0.000001 >= ?'}
           ''',
           allowNegative
-                ? [quantity, now, _pendingSync, productId, _companyId, _storeId]
-                : [
-                    quantity,
-                    now,
-                    _pendingSync,
-                    productId,
-                    _companyId,
-                    _storeId,
-                    quantity,
-                  ],
+              ? [quantity, now, _pendingSync, productId, _companyId, _storeId]
+              : [
+                  quantity,
+                  now,
+                  _pendingSync,
+                  productId,
+                  _companyId,
+                  _storeId,
+                  quantity,
+                ],
         );
         if (stockUpdated != 1) {
           throw InsufficientStockException(
@@ -1531,8 +1533,7 @@ class DatabaseService {
         whereArgs: [saleId, _companyId, _storeId],
       );
       for (final item in items) {
-        final quantity =
-            (item['quantity'] as num?)?.toDouble() ?? 0.0;
+        final quantity = (item['quantity'] as num?)?.toDouble() ?? 0.0;
         final productId = item['product_id'];
         if (quantity <= 0 || productId == null) continue;
 
@@ -1567,14 +1568,14 @@ class DatabaseService {
           'company_id': _companyId,
           'store_id': _storeId,
           'product_id': productId,
-          'product_sync_id': productRows.isEmpty
-              ? null
-              : productRows.first['sync_id'],
+          'product_sync_id':
+              productRows.isEmpty ? null : productRows.first['sync_id'],
           'sale_id': saleId,
           'sale_sync_id': sale['sync_id'],
           'movement_type': 'return',
           'quantity_delta': quantity,
-          'reason': 'Cancelled receipt ${sale['receipt_number']}: ${reason.trim()}',
+          'reason':
+              'Cancelled receipt ${sale['receipt_number']}: ${reason.trim()}',
           'created_at': now,
           'created_by': approvedBy.trim(),
           'sync_status': _pendingSync,
@@ -1653,8 +1654,7 @@ class DatabaseService {
     final db = await database;
     return await db.query(
       'sale_actions',
-      where:
-          'sale_id = ? AND company_id = ? AND store_id = ?',
+      where: 'sale_id = ? AND company_id = ? AND store_id = ?',
       whereArgs: [saleId, _companyId, _storeId],
       orderBy: 'created_at DESC',
     );
@@ -1909,8 +1909,7 @@ class DatabaseService {
             : movementRows.first['product_sync_id']?.toString();
         if (productSyncId != null &&
             productSyncId.isNotEmpty &&
-            !await _hasPendingProductChanges(
-                txn, companyId, productSyncId)) {
+            !await _hasPendingProductChanges(txn, companyId, productSyncId)) {
           await txn.update(
             'products',
             {'sync_status': _synced},
