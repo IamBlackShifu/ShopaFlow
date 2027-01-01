@@ -8,6 +8,7 @@ import 'dart:convert';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:intl/intl.dart';
 import 'package:crypto/crypto.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -19,12 +20,18 @@ import 'services/db_service.dart';
 import 'services/firebase_sync_service.dart';
 import 'services/printer_manager.dart';
 import 'services/quantity_rules.dart';
+import 'services/discount_rules.dart';
 import 'services/session_pin_service.dart';
 import 'printer_settings.dart';
 import 'package:csv/csv.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:pdf/pdf.dart';
 import 'package:file_picker/file_picker.dart';
+
+String _csvSafeText(Object? value) {
+  final text = value?.toString() ?? '';
+  return RegExp(r'^[\t\r ]*[=+\-@]').hasMatch(text) ? "'$text" : text;
+}
 
 // ================== MODELS & PROVIDERS ==================
 class ExchangeRateModel extends ChangeNotifier {
@@ -2938,6 +2945,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   List<Map<String, dynamic>> _products = [];
   Map<String, String>? _negativeSaleApproval;
   bool _checkoutInProgress = false;
+  String _discountType = 'none';
+  double _discountValue = 0;
   late DatabaseService db;
   bool _didScheduleInitialLoad = false;
 
@@ -2975,6 +2984,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
           items: items,
           total: (sale['total_amount'] ?? 0.0).toDouble(),
           paymentMethod: sale['payment_method'] ?? 'Cash',
+          discountAmount: asDouble(sale['discount_amount']),
           storeName: store.name,
           storeAddress: store.address,
         );
@@ -3001,6 +3011,9 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                   ...items.map((item) => pw.Text(
                       '${item['quantity']} ${item['unit_of_measure'] ?? ''} x ${item['name'] ?? item['product_id']} @ ${item['unit_price']}')),
                   pw.Divider(),
+                  if (asDouble(sale['discount_amount']) > 0)
+                    pw.Text(
+                        'Discount: -\$${asDouble(sale['discount_amount']).toStringAsFixed(2)}'),
                   pw.Text('Total: ${sale['total_amount']}',
                       style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
                   pw.Text('Payment: ${sale['payment_method']}'),
@@ -3064,8 +3077,111 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     }
   }
 
-  double get totalUSD => _cartNotifier.value
+  double get subtotalUSD => _cartNotifier.value
       .fold(0.0, (s, i) => s + asDouble(i['price']) * asDouble(i['qty']));
+
+  double get discountAmountUSD => calculateDiscountAmount(
+        subtotal: subtotalUSD,
+        type: _discountType,
+        value: _discountValue,
+      );
+
+  double get totalUSD => subtotalUSD - discountAmountUSD;
+
+  Future<void> _editDiscount() async {
+    final controller = TextEditingController(
+      text: _discountType == 'none' ? '' : _discountValue.toString(),
+    );
+    var type = _discountType == 'none' ? 'percent' : _discountType;
+    String? error;
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Sale discount'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<String>(
+                value: type,
+                decoration: const InputDecoration(labelText: 'Discount type'),
+                items: const [
+                  DropdownMenuItem(value: 'percent', child: Text('Percentage')),
+                  DropdownMenuItem(value: 'fixed', child: Text('Fixed amount')),
+                ],
+                onChanged: (value) {
+                  if (value != null) {
+                    setDialogState(() {
+                      type = value;
+                      error = null;
+                    });
+                  }
+                },
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: controller,
+                autofocus: true,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                decoration: InputDecoration(
+                  labelText:
+                      type == 'percent' ? 'Percentage (%)' : 'Amount (\$)',
+                  border: const OutlineInputBorder(),
+                  errorText: error,
+                ),
+              ),
+              if (type == 'percent')
+                const Padding(
+                  padding: EdgeInsets.only(top: 8),
+                  child: Text('Enter a value from 0 to 100.'),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, {
+                'type': 'none',
+                'value': 0.0,
+              }),
+              child: const Text('Remove discount'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final value = double.tryParse(controller.text.trim());
+                if (value == null) {
+                  setDialogState(() => error = 'Enter a valid discount.');
+                  return;
+                }
+                try {
+                  calculateDiscountAmount(
+                    subtotal: subtotalUSD,
+                    type: type,
+                    value: value,
+                  );
+                  Navigator.pop(dialogContext, {'type': type, 'value': value});
+                } on ArgumentError catch (validationError) {
+                  setDialogState(
+                      () => error = validationError.message.toString());
+                }
+              },
+              child: const Text('Apply'),
+            ),
+          ],
+        ),
+      ),
+    );
+    controller.dispose();
+    if (result == null || !mounted) return;
+    setState(() {
+      _discountType = result['type'] as String;
+      _discountValue = result['value'] as double;
+    });
+  }
 
   Future<double?> _showQuantityInputDialog({
     required String productName,
@@ -3288,7 +3404,9 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     }
     _checkoutInProgress = true;
     try {
-      final currentTotal = totalUSD;
+      final currentSubtotal = subtotalUSD;
+      final currentDiscount = discountAmountUSD;
+      final currentTotal = currentSubtotal - currentDiscount;
       final auth = context.read<AuthSessionModel>();
       final negativeItems = _cartNotifier.value.where((cartItem) {
         final stock = asDouble(cartItem['stock']);
@@ -3313,6 +3431,10 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
           builder: (_) => _PaymentDialog(total: currentTotal));
       if (method == null) return;
       final sale = {
+        'subtotal_amount': currentSubtotal,
+        'discount_amount': currentDiscount,
+        'discount_type': _discountType,
+        'discount_value': _discountValue,
         'total_amount': currentTotal,
         'payment_method': method,
         'sale_date': DateTime.now().toIso8601String(),
@@ -3379,6 +3501,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       _cartNotifier.value = [];
       _negativeSaleApproval = null;
       setState(() {
+        _discountType = 'none';
+        _discountValue = 0;
         query = '';
         _searchReset++;
         _showCart = false;
@@ -3391,6 +3515,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
           builder: (_) => AlertDialog(
                 title: const Text('Payment Successful'),
                 content: Text('Receipt: ${sale['receipt_number']}\n'
+                    '${currentDiscount > 0 ? 'Discount: -\$${currentDiscount.toStringAsFixed(2)}\n' : ''}'
                     'Total: \$${currentTotal.toStringAsFixed(2)}\n'
                     'Payment method: $method\n\n'
                     '${receiptPrinted ? 'Receipt sent to printer.' : 'Sale saved, but the receipt was not printed. Reprint it from Transactions.'}'),
@@ -3773,8 +3898,10 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
   Widget _cartTotals(double rate, List<Map<String, dynamic>> cart) {
     final totalItems = cart.fold<double>(0, (s, i) => s + asDouble(i['qty']));
-    final currentTotalUSD =
+    final currentSubtotalUSD =
         cart.fold(0.0, (s, i) => s + asDouble(i['price']) * asDouble(i['qty']));
+    final currentDiscountUSD = discountAmountUSD;
+    final currentTotalUSD = currentSubtotalUSD - currentDiscountUSD;
     return Material(
       elevation: 10,
       child: Container(
@@ -3807,13 +3934,34 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                   );
                 },
                 child: Text(
-                  "\$${currentTotalUSD.toStringAsFixed(2)}",
-                  key: ValueKey(currentTotalUSD.toStringAsFixed(2)),
+                  "\$${currentSubtotalUSD.toStringAsFixed(2)}",
+                  key: ValueKey(currentSubtotalUSD.toStringAsFixed(2)),
                   style: const TextStyle(
                       fontSize: 14, fontWeight: FontWeight.w600),
                 ),
               ),
             ]),
+            const SizedBox(height: 4),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                TextButton.icon(
+                  onPressed: cart.isEmpty ? null : _editDiscount,
+                  icon: const Icon(Icons.local_offer_outlined, size: 18),
+                  label: Text(_discountType == 'none'
+                      ? 'Add discount'
+                      : 'Edit discount (${_discountType == 'percent' ? '${_discountValue.toStringAsFixed(0)}%' : '\$${_discountValue.toStringAsFixed(2)}'})'),
+                ),
+                if (currentDiscountUSD > 0)
+                  Text(
+                    '-\$${currentDiscountUSD.toStringAsFixed(2)}',
+                    style: const TextStyle(
+                      color: Colors.green,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+              ],
+            ),
             const SizedBox(height: 4),
             Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
               Text('Total in ZWL',
@@ -5800,14 +5948,16 @@ class _ReportsScreenState extends State<ReportsScreen>
   bool _loading = true;
   Map<String, dynamic> _salesData = {};
   List<Map<String, dynamic>> _recentSales = [];
+  List<Map<String, dynamic>> _expenses = [];
   Map<String, dynamic> _inventoryData = {};
   int _todayTransactions = 0;
+  DateTime _expenseMonth = DateTime(DateTime.now().year, DateTime.now().month);
   bool _didScheduleInitialLoad = false;
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 3, vsync: this);
+    _tabController = TabController(length: 4, vsync: this);
     _tabController.addListener(() => setState(() {}));
   }
 
@@ -5831,8 +5981,14 @@ class _ReportsScreenState extends State<ReportsScreen>
     if (mounted) setState(() => _loading = true);
     try {
       final db = context.read<DatabaseService>();
+      final auth = context.read<AuthSessionModel>();
       final sales = await db.getAllSales();
       final products = await db.getAllProducts();
+      final expenseStart = DateTime(_expenseMonth.year, _expenseMonth.month);
+      final expenseEnd = DateTime(_expenseMonth.year, _expenseMonth.month + 1);
+      final expenses = auth.canViewReports
+          ? await db.getExpenses(start: expenseStart, end: expenseEnd)
+          : <Map<String, dynamic>>[];
 
       final today = DateTime.now();
       final startOfDay = DateTime(today.year, today.month, today.day);
@@ -5903,6 +6059,7 @@ class _ReportsScreenState extends State<ReportsScreen>
         };
 
         _recentSales = sales.take(10).toList();
+        _expenses = expenses;
         _todayTransactions = todayTransactions;
         _loading = false;
       });
@@ -5935,6 +6092,7 @@ class _ReportsScreenState extends State<ReportsScreen>
         items: printItems,
         total: (sale['total_amount'] as num).toDouble(),
         paymentMethod: sale['payment_method']?.toString() ?? 'Unknown',
+        discountAmount: asDouble(sale['discount_amount']),
         storeName: store.name,
         storeAddress: store.address,
       );
@@ -5942,6 +6100,228 @@ class _ReportsScreenState extends State<ReportsScreen>
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Unable to reprint the receipt.')),
+        );
+      }
+    }
+  }
+
+  Future<void> _addExpense() async {
+    final db = context.read<DatabaseService>();
+    final descriptionController = TextEditingController();
+    final amountController = TextEditingController();
+    final notesController = TextEditingController();
+    const categories = [
+      'Rent',
+      'Rates',
+      'Utilities',
+      'Salaries',
+      'Transport',
+      'Supplies',
+      'Maintenance',
+      'Other',
+    ];
+    var category = categories.first;
+    var paymentMethod = 'Cash';
+    var expenseDate = DateTime.now();
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Record expense'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  value: category,
+                  decoration: const InputDecoration(labelText: 'Category'),
+                  items: categories
+                      .map((value) =>
+                          DropdownMenuItem(value: value, child: Text(value)))
+                      .toList(),
+                  onChanged: (value) {
+                    if (value != null) setDialogState(() => category = value);
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: descriptionController,
+                  decoration: const InputDecoration(
+                    labelText: 'Description',
+                    border: OutlineInputBorder(),
+                  ),
+                  maxLength: 200,
+                  textCapitalization: TextCapitalization.sentences,
+                ),
+                TextField(
+                  controller: amountController,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(
+                    labelText: 'Amount (USD)',
+                    prefixText: '\$',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<String>(
+                  value: paymentMethod,
+                  decoration:
+                      const InputDecoration(labelText: 'Payment method'),
+                  items: const [
+                    DropdownMenuItem(value: 'Cash', child: Text('Cash')),
+                    DropdownMenuItem(
+                        value: 'Bank transfer', child: Text('Bank transfer')),
+                    DropdownMenuItem(value: 'Card', child: Text('Card')),
+                    DropdownMenuItem(value: 'Other', child: Text('Other')),
+                  ],
+                  onChanged: (value) {
+                    if (value != null) {
+                      setDialogState(() => paymentMethod = value);
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: () async {
+                      final picked = await showDatePicker(
+                        context: dialogContext,
+                        initialDate: expenseDate,
+                        firstDate: DateTime(2000),
+                        lastDate: DateTime.now(),
+                      );
+                      if (picked != null) {
+                        setDialogState(() => expenseDate = picked);
+                      }
+                    },
+                    icon: const Icon(Icons.calendar_today),
+                    label: Text(
+                        'Date: ${expenseDate.day}/${expenseDate.month}/${expenseDate.year}'),
+                  ),
+                ),
+                TextField(
+                  controller: notesController,
+                  decoration: const InputDecoration(
+                    labelText: 'Notes (optional)',
+                    border: OutlineInputBorder(),
+                  ),
+                  maxLength: 500,
+                  maxLines: 2,
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final amount = double.tryParse(amountController.text.trim());
+                if (descriptionController.text.trim().isEmpty ||
+                    amount == null ||
+                    !amount.isFinite ||
+                    amount <= 0) {
+                  return;
+                }
+                Navigator.pop(dialogContext, {
+                  'category': category,
+                  'description': descriptionController.text.trim(),
+                  'amount': amount,
+                  'expense_date': expenseDate,
+                  'payment_method': paymentMethod,
+                  'notes': notesController.text.trim(),
+                });
+              },
+              child: const Text('Save expense'),
+            ),
+          ],
+        ),
+      ),
+    );
+    descriptionController.dispose();
+    amountController.dispose();
+    notesController.dispose();
+    if (result == null || !mounted) return;
+
+    try {
+      await db.addExpense(
+        category: result['category'] as String,
+        description: result['description'] as String,
+        amount: result['amount'] as double,
+        expenseDate: result['expense_date'] as DateTime,
+        paymentMethod: result['payment_method'] as String,
+        notes: result['notes'] as String,
+      );
+      final sync = await FirebaseSyncService(databaseService: db)
+          .syncPendingChanges(retryFailed: true);
+      await _loadReportsData();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(sync.failed > 0
+              ? 'Expense saved locally; cloud sync will retry.'
+              : 'Expense saved.'),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Unable to save expense: $error')),
+      );
+    }
+  }
+
+  Future<void> _exportExpenses() async {
+    try {
+      final start = DateTime(_expenseMonth.year, _expenseMonth.month);
+      final end = DateTime(_expenseMonth.year, _expenseMonth.month + 1);
+      final expenses = await context
+          .read<DatabaseService>()
+          .getExpenses(start: start, end: end);
+      if (expenses.isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+                content: Text('No expenses to export for this month.')),
+          );
+        }
+        return;
+      }
+      final rows = <List<dynamic>>[
+        [
+          'Date',
+          'Category',
+          'Description',
+          'Amount USD',
+          'Payment Method',
+          'Notes',
+          'Recorded By'
+        ],
+        ...expenses.map((expense) => [
+              _csvSafeText(expense['expense_date']),
+              _csvSafeText(expense['category']),
+              _csvSafeText(expense['description']),
+              expense['amount'],
+              _csvSafeText(expense['payment_method']),
+              _csvSafeText(expense['notes']),
+              _csvSafeText(expense['created_by']),
+            ]),
+      ];
+      final csv = const ListToCsvConverter().convert(rows);
+      final dir = await getTemporaryDirectory();
+      final month =
+          '${_expenseMonth.year}-${_expenseMonth.month.toString().padLeft(2, '0')}';
+      final file = File('${dir.path}/expenses_$month.csv');
+      await file.writeAsString(csv);
+      await Share.shareXFiles([XFile(file.path)], text: 'Expenses for $month');
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Unable to export expenses: $error')),
         );
       }
     }
@@ -6033,18 +6413,21 @@ class _ReportsScreenState extends State<ReportsScreen>
     final db = context.read<DatabaseService>();
     final sales = await db.getAllSales();
     if (sales.isEmpty) {
-      if (mounted)
+      if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('No sales to export')));
+      }
       return;
     }
 
     List<List<dynamic>> rows = [
-      ['ID', 'Total Amount', 'Payment Method', 'Date']
+      ['ID', 'Subtotal', 'Discount', 'Total Amount', 'Payment Method', 'Date']
     ];
     for (var sale in sales) {
       rows.add([
         sale['id'],
+        sale['subtotal_amount'] ?? sale['total_amount'],
+        sale['discount_amount'] ?? 0,
         sale['total_amount'],
         sale['payment_method'],
         sale['sale_date']
@@ -6076,6 +6459,20 @@ class _ReportsScreenState extends State<ReportsScreen>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  if (asDouble(sale['discount_amount']) > 0) ...[
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Subtotal'),
+                      trailing: Text(
+                          '\$${asDouble(sale['subtotal_amount']).toStringAsFixed(2)}'),
+                    ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Discount'),
+                      trailing: Text(
+                          '-\$${asDouble(sale['discount_amount']).toStringAsFixed(2)}'),
+                    ),
+                  ],
                   ...items.map((item) {
                     final isButchery =
                         context.read<BusinessModeModel>().isButchery;
@@ -6151,7 +6548,12 @@ class _ReportsScreenState extends State<ReportsScreen>
               onPressed: _exportSales,
               label: const Text('Export Sales'),
               icon: const Icon(Icons.download))
-          : null,
+          : _tabController.index == 3 && auth.canViewReports
+              ? FloatingActionButton.extended(
+                  onPressed: _exportExpenses,
+                  label: const Text('Export Month'),
+                  icon: const Icon(Icons.download))
+              : null,
       body: Column(
         children: [
           Container(
@@ -6165,6 +6567,7 @@ class _ReportsScreenState extends State<ReportsScreen>
                 Tab(icon: Icon(Icons.bar_chart), text: 'Sales'),
                 Tab(icon: Icon(Icons.inventory_2), text: 'Inventory'),
                 Tab(icon: Icon(Icons.receipt_long), text: 'Transactions'),
+                Tab(icon: Icon(Icons.payments_outlined), text: 'Expenses'),
               ],
             ),
           ),
@@ -6176,7 +6579,8 @@ class _ReportsScreenState extends State<ReportsScreen>
                     children: [
                       _buildSalesTab(),
                       _buildInventoryTab(),
-                      _buildTransactionsTab()
+                      _buildTransactionsTab(),
+                      _buildExpensesTab(),
                     ],
                   ),
           ),
@@ -6363,6 +6767,113 @@ class _ReportsScreenState extends State<ReportsScreen>
                 );
               },
             ),
+    );
+  }
+
+  Future<void> _changeExpenseMonth(int offset) async {
+    final nextMonth = DateTime(
+      _expenseMonth.year,
+      _expenseMonth.month + offset,
+    );
+    final currentMonth = DateTime(DateTime.now().year, DateTime.now().month);
+    if (nextMonth.isAfter(currentMonth)) return;
+    setState(() => _expenseMonth = nextMonth);
+    await _loadReportsData();
+  }
+
+  Widget _buildExpensesTab() {
+    final auth = context.watch<AuthSessionModel>();
+    if (!auth.canViewReports) {
+      return const Center(
+          child: Text('Only managers and admins can view expenses.'));
+    }
+    final total = _expenses.fold<double>(
+      0,
+      (amount, expense) => amount + asDouble(expense['amount']),
+    );
+    final currentMonth = DateTime(DateTime.now().year, DateTime.now().month);
+    final monthLabel = DateFormat.yMMMM().format(_expenseMonth);
+    return RefreshIndicator(
+      onRefresh: _loadReportsData,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(16),
+        children: [
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  IconButton(
+                    tooltip: 'Previous month',
+                    onPressed: () => _changeExpenseMonth(-1),
+                    icon: const Icon(Icons.chevron_left),
+                  ),
+                  Text(monthLabel,
+                      style: const TextStyle(
+                          fontSize: 18, fontWeight: FontWeight.bold)),
+                  IconButton(
+                    tooltip: 'Next month',
+                    onPressed: _expenseMonth.isBefore(currentMonth)
+                        ? () => _changeExpenseMonth(1)
+                        : null,
+                    icon: const Icon(Icons.chevron_right),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const CircleAvatar(child: Icon(Icons.payments_outlined)),
+              title: const Text('Total expenses'),
+              trailing: Text(
+                '\$${total.toStringAsFixed(2)}',
+                style:
+                    const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          FilledButton.icon(
+            onPressed: _addExpense,
+            icon: const Icon(Icons.add),
+            label: const Text('Record expense'),
+          ),
+          const SizedBox(height: 12),
+          if (_expenses.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(28),
+              child: Center(child: Text('No expenses recorded this month.')),
+            )
+          else
+            ..._expenses.map((expense) {
+              final date = DateTime.tryParse(
+                    expense['expense_date']?.toString() ?? '',
+                  ) ??
+                  DateTime.now();
+              return Card(
+                child: ListTile(
+                  leading: const Icon(Icons.receipt_long),
+                  title: Text(
+                    expense['description']?.toString() ?? 'Expense',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    '${expense['category'] ?? 'Other'} • ${_formatDate(date)}'
+                    '${(expense['payment_method']?.toString() ?? '').isEmpty ? '' : ' • ${expense['payment_method']}'}',
+                  ),
+                  trailing: Text(
+                    '\$${asDouble(expense['amount']).toStringAsFixed(2)}',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ),
+              );
+            }),
+        ],
+      ),
     );
   }
 

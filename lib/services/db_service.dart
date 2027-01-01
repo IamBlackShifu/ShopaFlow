@@ -4,6 +4,8 @@ import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 
+import 'discount_rules.dart';
+
 class InsufficientStockException implements Exception {
   InsufficientStockException({
     required this.productId,
@@ -28,7 +30,7 @@ class InsufficientStockException implements Exception {
 
 class DatabaseService {
   static Database? _database;
-  static const int _dbVersion = 7;
+  static const int _dbVersion = 8;
   static const String defaultCompanyId = 'local-company';
   static const String defaultStoreId = 'local-store';
   static const String defaultRegisterId = 'local-register';
@@ -115,6 +117,10 @@ class DatabaseService {
         company_id TEXT NOT NULL DEFAULT '$defaultCompanyId',
         store_id TEXT NOT NULL DEFAULT '$defaultStoreId',
         register_id TEXT NOT NULL DEFAULT '$defaultRegisterId',
+        subtotal_amount REAL NOT NULL DEFAULT 0,
+        discount_amount REAL NOT NULL DEFAULT 0,
+        discount_type TEXT NOT NULL DEFAULT 'none',
+        discount_value REAL NOT NULL DEFAULT 0,
         total_amount REAL NOT NULL,
         payment_method TEXT NOT NULL,
         sale_date TEXT NOT NULL,
@@ -151,6 +157,8 @@ class DatabaseService {
         FOREIGN KEY (product_id) REFERENCES products (id)
       )
     ''');
+
+    await _createExpenseTable(db);
 
     await db.execute('''
       CREATE TABLE customers (
@@ -255,10 +263,25 @@ class DatabaseService {
       await _addColumnIfMissing(db, 'products', 'unit_of_measure', 'TEXT');
       await _addColumnIfMissing(db, 'sale_items', 'unit_of_measure', 'TEXT');
     }
+    if (oldVersion < 8) {
+      await _addColumnIfMissing(
+          db, 'sales', 'subtotal_amount', 'REAL NOT NULL DEFAULT 0');
+      await _addColumnIfMissing(
+          db, 'sales', 'discount_amount', 'REAL NOT NULL DEFAULT 0');
+      await _addColumnIfMissing(
+          db, 'sales', 'discount_type', "TEXT NOT NULL DEFAULT 'none'");
+      await _addColumnIfMissing(
+          db, 'sales', 'discount_value', 'REAL NOT NULL DEFAULT 0');
+      await db.execute(
+          'UPDATE sales SET subtotal_amount = total_amount WHERE subtotal_amount = 0 AND discount_amount = 0');
+      await _createExpenseTable(db);
+      await _createIndexes(db);
+    }
   }
 
   Future<void> _onOpen(Database db) async {
     await _createSaasTables(db);
+    await _createExpenseTable(db);
     await _addColumnIfMissing(db, 'companies', 'owner_user_id', 'TEXT');
     await _addColumnIfMissing(
         db, 'companies', 'operating_status', "TEXT NOT NULL DEFAULT 'paused'");
@@ -269,6 +292,27 @@ class DatabaseService {
     await _backfillSyncMetadata(db);
     await _createAuditTables(db);
     await _addSaleAuditColumns(db);
+  }
+
+  Future<void> _createExpenseTable(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS expenses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sync_id TEXT UNIQUE NOT NULL,
+        company_id TEXT NOT NULL,
+        store_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        description TEXT NOT NULL,
+        amount REAL NOT NULL,
+        expense_date TEXT NOT NULL,
+        payment_method TEXT,
+        notes TEXT,
+        created_at TEXT NOT NULL,
+        created_by TEXT,
+        sync_status TEXT NOT NULL DEFAULT '$_pendingSync',
+        version INTEGER NOT NULL DEFAULT 1
+      )
+    ''');
   }
 
   Future<void> _createAuditTables(DatabaseExecutor db) async {
@@ -435,6 +479,8 @@ class DatabaseService {
         'CREATE INDEX IF NOT EXISTS idx_categories_scope ON categories(company_id, deleted_at, name)');
     await db.execute(
         'CREATE INDEX IF NOT EXISTS idx_sales_scope_date ON sales(company_id, store_id, sale_date)');
+    await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_expenses_scope_date ON expenses(company_id, store_id, expense_date)');
     await db.execute(
         'CREATE INDEX IF NOT EXISTS idx_sale_items_sale ON sale_items(sale_id)');
     await db.execute(
@@ -1282,9 +1328,37 @@ class DatabaseService {
       throw StateError('This receipt has already been recorded.');
     }
     final totalAmount = (sale['total_amount'] as num?)?.toDouble() ?? 0.0;
-    if (!totalAmount.isFinite) {
-      throw ArgumentError('Sale total must be a finite number.');
+    final subtotalAmount =
+        (sale['subtotal_amount'] as num?)?.toDouble() ?? totalAmount;
+    final discountAmount = (sale['discount_amount'] as num?)?.toDouble() ?? 0.0;
+    final discountType = sale['discount_type']?.toString() ?? 'none';
+    final discountValue = (sale['discount_value'] as num?)?.toDouble() ?? 0.0;
+    if (!totalAmount.isFinite ||
+        !subtotalAmount.isFinite ||
+        !discountAmount.isFinite ||
+        !discountValue.isFinite ||
+        subtotalAmount < 0 ||
+        discountAmount < 0 ||
+        discountAmount > subtotalAmount ||
+        (subtotalAmount - discountAmount - totalAmount).abs() > 0.01 ||
+        !const {'none', 'percent', 'fixed'}.contains(discountType) ||
+        (discountType == 'percent' &&
+            (discountValue < 0 || discountValue > 100)) ||
+        discountValue < 0) {
+      throw ArgumentError('Sale totals and discount values are invalid.');
     }
+    final expectedDiscount = calculateDiscountAmount(
+      subtotal: subtotalAmount,
+      type: discountType,
+      value: discountValue,
+    );
+    if ((discountAmount - expectedDiscount).abs() > 0.01) {
+      throw ArgumentError('Discount amount does not match the discount rule.');
+    }
+    sale['subtotal_amount'] = subtotalAmount;
+    sale['discount_amount'] = discountAmount;
+    sale['discount_type'] = discountType;
+    sale['discount_value'] = discountValue;
     sale['sync_id'] ??= _newSyncId('sale');
     sale['company_id'] = _companyId;
     sale['store_id'] = _storeId;
@@ -1693,6 +1767,77 @@ class DatabaseService {
     };
   }
 
+  Future<int> addExpense({
+    required String category,
+    required String description,
+    required double amount,
+    required DateTime expenseDate,
+    String? paymentMethod,
+    String? notes,
+  }) async {
+    if (!const {'owner', 'admin', 'manager'}.contains(_role)) {
+      throw StateError('Only managers and admins can record expenses.');
+    }
+    if (category.trim().isEmpty || description.trim().isEmpty) {
+      throw ArgumentError('Expense category and description are required.');
+    }
+    if (!amount.isFinite || amount <= 0) {
+      throw ArgumentError('Expense amount must be greater than zero.');
+    }
+
+    final db = await database;
+    final now = DateTime.now().toIso8601String();
+    final expense = <String, dynamic>{
+      'sync_id': _newSyncId('expense'),
+      'company_id': _companyId,
+      'store_id': _storeId,
+      'category': category.trim(),
+      'description': description.trim(),
+      'amount': amount,
+      'expense_date': expenseDate.toIso8601String(),
+      'payment_method': paymentMethod?.trim(),
+      'notes': notes?.trim(),
+      'created_at': now,
+      'created_by': _userId,
+      'sync_status': _pendingSync,
+      'version': 1,
+    };
+    return db.transaction((txn) async {
+      final id = await txn.insert('expenses', expense);
+      await _enqueueSyncChange(
+        txn,
+        'expense',
+        expense['sync_id'].toString(),
+        'create',
+        expense,
+        localId: id,
+      );
+      return id;
+    });
+  }
+
+  Future<List<Map<String, dynamic>>> getExpenses({
+    required DateTime start,
+    required DateTime end,
+  }) async {
+    if (!end.isAfter(start)) {
+      throw ArgumentError('Expense date range must have a positive duration.');
+    }
+    final db = await database;
+    return db.query(
+      'expenses',
+      where:
+          'company_id = ? AND store_id = ? AND expense_date >= ? AND expense_date < ?',
+      whereArgs: [
+        _companyId,
+        _storeId,
+        start.toIso8601String(),
+        end.toIso8601String(),
+      ],
+      orderBy: 'expense_date DESC',
+    );
+  }
+
   // Customer methods
   Future<List<Map<String, dynamic>>> getAllCustomers() async {
     final db = await database;
@@ -1999,6 +2144,7 @@ class DatabaseService {
       'inventory_movements',
       'categories',
       'sale_actions',
+      'expenses',
     };
     if (!allowedTables.contains(table)) {
       throw ArgumentError('Unsupported sync table: $table');
@@ -2070,6 +2216,9 @@ class DatabaseService {
     final saleActions = await db.query('sale_actions',
         where: 'company_id = ? AND store_id = ?',
         whereArgs: [_companyId, _storeId]);
+    final expenses = await db.query('expenses',
+        where: 'company_id = ? AND store_id = ?',
+        whereArgs: [_companyId, _storeId]);
 
     return {
       'company_id': _companyId,
@@ -2080,6 +2229,7 @@ class DatabaseService {
       'customers': customers,
       'inventory_movements': inventoryMovements,
       'sale_actions': saleActions,
+      'expenses': expenses,
       'exported_at': DateTime.now().toIso8601String(),
     };
   }
@@ -2105,6 +2255,9 @@ class DatabaseService {
       await txn.delete('customers',
           where: 'company_id = ? AND store_id = ?',
           whereArgs: [_companyId, _storeId]);
+      await txn.delete('expenses',
+          where: 'company_id = ? AND store_id = ?',
+          whereArgs: [_companyId, _storeId]);
 
       if (data['products'] != null) {
         for (final product in data['products']) {
@@ -2126,10 +2279,26 @@ class DatabaseService {
         }
       }
 
+      if (data['expenses'] != null) {
+        for (final expense in data['expenses']) {
+          await txn.insert('expenses', {
+            ...Map<String, dynamic>.from(expense),
+            'company_id': _companyId,
+            'store_id': _storeId
+          });
+        }
+      }
+
       if (data['sales'] != null) {
         for (final sale in data['sales']) {
+          final saleRow = Map<String, dynamic>.from(sale);
           await txn.insert('sales', {
-            ...Map<String, dynamic>.from(sale),
+            ...saleRow,
+            'subtotal_amount':
+                saleRow['subtotal_amount'] ?? saleRow['total_amount'] ?? 0,
+            'discount_amount': saleRow['discount_amount'] ?? 0,
+            'discount_type': saleRow['discount_type'] ?? 'none',
+            'discount_value': saleRow['discount_value'] ?? 0,
             'company_id': _companyId,
             'store_id': _storeId
           });
@@ -2177,6 +2346,9 @@ class DatabaseService {
           where: 'company_id = ? AND store_id = ?',
           whereArgs: [_companyId, _storeId]);
       await txn.delete('customers',
+          where: 'company_id = ? AND store_id = ?',
+          whereArgs: [_companyId, _storeId]);
+      await txn.delete('expenses',
           where: 'company_id = ? AND store_id = ?',
           whereArgs: [_companyId, _storeId]);
     });

@@ -38,6 +38,7 @@ abstract class PrinterServiceInterface extends ChangeNotifier {
     required List<Map<String, dynamic>> items,
     required double total,
     required String paymentMethod,
+    double discountAmount = 0,
     String? storeName,
     String? storeAddress,
   });

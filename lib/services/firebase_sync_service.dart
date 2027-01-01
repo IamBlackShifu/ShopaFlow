@@ -113,6 +113,7 @@ class FirebaseSyncService {
       case 'sale':
       case 'sale_item':
       case 'inventory_movement':
+      case 'expense':
         return 5;
       default:
         return 9;
@@ -190,6 +191,7 @@ class FirebaseSyncService {
         'customers': 'customers',
         'inventory_movements': 'inventory_movements',
         'sale_actions': 'sale_actions',
+        'expenses': 'expenses',
       }.entries) {
         final snapshot = await companyRef
             .collection(entry.key)
@@ -476,6 +478,8 @@ class FirebaseSyncService {
         return 'inventory_movements';
       case 'sale_action':
         return 'sale_actions';
+      case 'expense':
+        return 'expenses';
       default:
         return entityType;
     }

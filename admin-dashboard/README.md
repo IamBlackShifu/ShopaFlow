@@ -41,6 +41,8 @@ Role assignment is hierarchical:
 - managers can manage inventory and reports but cannot manage the team
 - cashiers use the POS only
 
+Managers and administrators can record store expenses such as rent, rates, utilities, and supplies in the **Expenses** page. Expenses recorded in the POS are synced to this page, and the dashboard can export the selected month and store as CSV.
+
 Firestore Security Rules enforce these constraints even if someone bypasses the UI. Employee creation requires Email/Password Authentication to be enabled in Firebase Console.
 
 ## Multi-store operations and tenant cleanup

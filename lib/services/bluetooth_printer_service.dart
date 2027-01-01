@@ -4,7 +4,8 @@ import 'package:esc_pos_utils_plus/esc_pos_utils_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'printer_service_interface.dart';
 
-class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceInterface {
+class BluetoothPrinterService extends ChangeNotifier
+    implements PrinterServiceInterface {
   @override
   PrinterType get printerType => PrinterType.bluetooth;
 
@@ -30,7 +31,8 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
       notifyListeners();
       return;
     }
-    _connectedPrinter = BluetoothInfo(name: name ?? 'Saved printer', macAdress: mac);
+    _connectedPrinter =
+        BluetoothInfo(name: name ?? 'Saved printer', macAdress: mac);
     _connectionStatus = 'Reconnecting to ${name ?? 'saved printer'}...';
     notifyListeners();
     await connectToPrinter(_connectedPrinter!);
@@ -61,13 +63,13 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
 
   List<BluetoothInfo> get availablePrinters => _availablePrinters;
   BluetoothInfo? get connectedPrinter => _connectedPrinter;
-  
+
   @override
   bool get isConnected => _isConnected;
-  
+
   @override
   String get connectionStatus => _connectionStatus;
-  
+
   @override
   int get paperSize => _paperSize;
 
@@ -102,7 +104,8 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
         return;
       }
 
-      final List<BluetoothInfo> printers = await PrintBluetoothThermal.pairedBluetooths;
+      final List<BluetoothInfo> printers =
+          await PrintBluetoothThermal.pairedBluetooths;
       _availablePrinters = printers;
       _connectionStatus = 'Found ${printers.length} printer(s)';
       notifyListeners();
@@ -134,8 +137,9 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
       _connectionStatus = 'Connecting to ${printer.name}...';
       notifyListeners();
 
-      final bool result = await PrintBluetoothThermal.connect(macPrinterAddress: printer.macAdress);
-      
+      final bool result = await PrintBluetoothThermal.connect(
+          macPrinterAddress: printer.macAdress);
+
       if (result) {
         _connectedPrinter = printer;
         _isConnected = true;
@@ -146,7 +150,7 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
       } else {
         _connectionStatus = 'Failed to connect to ${printer.name}';
       }
-      
+
       notifyListeners();
       return result;
     } catch (e) {
@@ -188,7 +192,8 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
   @override
   Future<bool> printTestReceipt({String? storeName}) async {
     if (!await ensureConnected()) {
-      _connectionStatus = 'Printer unavailable. Please connect in Printer Settings';
+      _connectionStatus =
+          'Printer unavailable. Please connect in Printer Settings';
       notifyListeners();
       return false;
     }
@@ -196,12 +201,17 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
     try {
       List<int> bytes = [];
       final profile = await CapabilityProfile.load();
-      final generator = Generator(_paperSize == 58 ? PaperSize.mm58 : PaperSize.mm80, profile);
+      final generator = Generator(
+          _paperSize == 58 ? PaperSize.mm58 : PaperSize.mm80, profile);
 
       // Header
       bytes += generator.text(
         storeName ?? 'ShopaFlow POS',
-        styles: const PosStyles(align: PosAlign.center, bold: true, height: PosTextSize.size2, width: PosTextSize.size2),
+        styles: const PosStyles(
+            align: PosAlign.center,
+            bold: true,
+            height: PosTextSize.size2,
+            width: PosTextSize.size2),
       );
       bytes += generator.text(
         'Test Receipt',
@@ -211,8 +221,10 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
       bytes += generator.emptyLines(1);
 
       // Body
-      bytes += generator.text('Date: ${DateTime.now().toString().substring(0, 16)}');
-      bytes += generator.text('Printer: ${_connectedPrinter?.name ?? "Unknown"}');
+      bytes +=
+          generator.text('Date: ${DateTime.now().toString().substring(0, 16)}');
+      bytes +=
+          generator.text('Printer: ${_connectedPrinter?.name ?? "Unknown"}');
       bytes += generator.text('Paper Size: ${_paperSize}mm');
       bytes += generator.emptyLines(1);
       bytes += generator.hr();
@@ -220,21 +232,33 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
       // Test items
       bytes += generator.row([
         PosColumn(text: 'Item', width: 6, styles: const PosStyles(bold: true)),
-        PosColumn(text: 'Price', width: 6, styles: const PosStyles(bold: true, align: PosAlign.right)),
+        PosColumn(
+            text: 'Price',
+            width: 6,
+            styles: const PosStyles(bold: true, align: PosAlign.right)),
       ]);
       bytes += generator.hr(ch: '-');
       bytes += generator.row([
         PosColumn(text: 'Test Item 1', width: 6),
-        PosColumn(text: '£10.00', width: 6, styles: const PosStyles(align: PosAlign.right)),
+        PosColumn(
+            text: '£10.00',
+            width: 6,
+            styles: const PosStyles(align: PosAlign.right)),
       ]);
       bytes += generator.row([
         PosColumn(text: 'Test Item 2', width: 6),
-        PosColumn(text: '£25.50', width: 6, styles: const PosStyles(align: PosAlign.right)),
+        PosColumn(
+            text: '£25.50',
+            width: 6,
+            styles: const PosStyles(align: PosAlign.right)),
       ]);
       bytes += generator.hr();
       bytes += generator.row([
         PosColumn(text: 'TOTAL', width: 6, styles: const PosStyles(bold: true)),
-        PosColumn(text: '£35.50', width: 6, styles: const PosStyles(bold: true, align: PosAlign.right)),
+        PosColumn(
+            text: '£35.50',
+            width: 6,
+            styles: const PosStyles(bold: true, align: PosAlign.right)),
       ]);
       bytes += generator.emptyLines(1);
 
@@ -252,7 +276,7 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
 
       // Send to printer
       await PrintBluetoothThermal.writeBytes(bytes);
-      
+
       _connectionStatus = 'Test receipt printed successfully';
       notifyListeners();
       return true;
@@ -271,11 +295,13 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
     required List<Map<String, dynamic>> items,
     required double total,
     required String paymentMethod,
+    double discountAmount = 0,
     String? storeName,
     String? storeAddress,
   }) async {
     if (!await ensureConnected()) {
-      _connectionStatus = 'Printer unavailable. Please connect in Printer Settings';
+      _connectionStatus =
+          'Printer unavailable. Please connect in Printer Settings';
       notifyListeners();
       return false;
     }
@@ -283,12 +309,17 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
     try {
       List<int> bytes = [];
       final profile = await CapabilityProfile.load();
-      final generator = Generator(_paperSize == 58 ? PaperSize.mm58 : PaperSize.mm80, profile);
+      final generator = Generator(
+          _paperSize == 58 ? PaperSize.mm58 : PaperSize.mm80, profile);
 
       // Header
       bytes += generator.text(
         storeName ?? 'ShopaFlow POS',
-        styles: const PosStyles(align: PosAlign.center, bold: true, height: PosTextSize.size2, width: PosTextSize.size2),
+        styles: const PosStyles(
+            align: PosAlign.center,
+            bold: true,
+            height: PosTextSize.size2,
+            width: PosTextSize.size2),
       );
       if (storeAddress != null && storeAddress.isNotEmpty) {
         bytes += generator.text(
@@ -310,8 +341,14 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
       // Items
       bytes += generator.row([
         PosColumn(text: 'Item', width: 6, styles: const PosStyles(bold: true)),
-        PosColumn(text: 'Qty', width: 2, styles: const PosStyles(bold: true, align: PosAlign.center)),
-        PosColumn(text: 'Price', width: 4, styles: const PosStyles(bold: true, align: PosAlign.right)),
+        PosColumn(
+            text: 'Qty',
+            width: 2,
+            styles: const PosStyles(bold: true, align: PosAlign.center)),
+        PosColumn(
+            text: 'Price',
+            width: 4,
+            styles: const PosStyles(bold: true, align: PosAlign.right)),
       ]);
       bytes += generator.hr(ch: '-');
 
@@ -319,21 +356,44 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
         final qtyValue = (item['quantity'] as num?)?.toDouble() ?? 1.0;
         final qtyText = qtyValue == qtyValue.roundToDouble()
             ? qtyValue.toStringAsFixed(0)
-            : qtyValue.toStringAsFixed(3).replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+            : qtyValue
+                .toStringAsFixed(3)
+                .replaceFirst(RegExp(r'0+$'), '')
+                .replaceFirst(RegExp(r'\.$'), '');
         bytes += generator.row([
           PosColumn(text: item['name'] ?? '', width: 6),
-          PosColumn(text: qtyText, width: 2, styles: const PosStyles(align: PosAlign.center)),
-          PosColumn(text: '${(item['total_price'] ?? 0.0).toStringAsFixed(2)}', width: 4, styles: const PosStyles(align: PosAlign.right)),
+          PosColumn(
+              text: qtyText,
+              width: 2,
+              styles: const PosStyles(align: PosAlign.center)),
+          PosColumn(
+              text: '${(item['total_price'] ?? 0.0).toStringAsFixed(2)}',
+              width: 4,
+              styles: const PosStyles(align: PosAlign.right)),
         ]);
       }
 
       bytes += generator.hr();
+      if (discountAmount > 0) {
+        bytes +=
+            generator.text('Discount: -${discountAmount.toStringAsFixed(2)}');
+      }
       bytes += generator.row([
-        PosColumn(text: 'TOTAL', width: 8, styles: const PosStyles(bold: true, height: PosTextSize.size2, width: PosTextSize.size2)),
+        PosColumn(
+            text: 'TOTAL',
+            width: 8,
+            styles: const PosStyles(
+                bold: true,
+                height: PosTextSize.size2,
+                width: PosTextSize.size2)),
         PosColumn(
           text: total.toStringAsFixed(2),
           width: 4,
-          styles: const PosStyles(bold: true, align: PosAlign.right, height: PosTextSize.size2, width: PosTextSize.size2),
+          styles: const PosStyles(
+              bold: true,
+              align: PosAlign.right,
+              height: PosTextSize.size2,
+              width: PosTextSize.size2),
         ),
       ]);
       bytes += generator.emptyLines(1);
@@ -352,7 +412,7 @@ class BluetoothPrinterService extends ChangeNotifier implements PrinterServiceIn
 
       // Send to printer
       await PrintBluetoothThermal.writeBytes(bytes);
-      
+
       _connectionStatus = 'Receipt printed successfully';
       notifyListeners();
       return true;

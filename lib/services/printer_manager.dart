@@ -17,14 +17,15 @@ class PrinterManager extends ChangeNotifier {
   PrinterType get selectedType => _selectedType;
 
   bool get isConnected => _activePrinter?.isConnected ?? false;
-  String get connectionStatus => _activePrinter?.connectionStatus ?? 'No printer selected';
+  String get connectionStatus =>
+      _activePrinter?.connectionStatus ?? 'No printer selected';
   int get paperSize => _activePrinter?.paperSize ?? 58;
 
   PrinterManager() {
     // Listen to changes in both services
     _bluetoothService.addListener(_onServiceUpdate);
     _sunmiService.addListener(_onServiceUpdate);
-    
+
     // Default to Bluetooth
     _activePrinter = _bluetoothService;
     _restorePrinterSelection();
@@ -54,7 +55,7 @@ class PrinterManager extends ChangeNotifier {
     if (_selectedType == type) return;
 
     _selectedType = type;
-    
+
     switch (type) {
       case PrinterType.bluetooth:
         _activePrinter = _bluetoothService;
@@ -65,7 +66,7 @@ class PrinterManager extends ChangeNotifier {
         await _sunmiService.checkAvailability();
         break;
     }
-    
+
     notifyListeners();
   }
 
@@ -90,7 +91,8 @@ class PrinterManager extends ChangeNotifier {
   Future<bool> ensureConnected() async {
     if (_activePrinter == null) return false;
     if (_activePrinter is BluetoothPrinterService) {
-      return await (_activePrinter as BluetoothPrinterService).ensureConnected();
+      return await (_activePrinter as BluetoothPrinterService)
+          .ensureConnected();
     }
     if (_activePrinter is SunmiPrinterService) {
       return await (_activePrinter as SunmiPrinterService).checkAvailability();
@@ -123,6 +125,7 @@ class PrinterManager extends ChangeNotifier {
     required List<Map<String, dynamic>> items,
     required double total,
     required String paymentMethod,
+    double discountAmount = 0,
     String? storeName,
     String? storeAddress,
   }) async {
@@ -133,6 +136,7 @@ class PrinterManager extends ChangeNotifier {
       items: items,
       total: total,
       paymentMethod: paymentMethod,
+      discountAmount: discountAmount,
       storeName: storeName,
       storeAddress: storeAddress,
     );

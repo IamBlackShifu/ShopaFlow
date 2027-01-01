@@ -141,6 +141,7 @@ class SunmiPrinterService extends ChangeNotifier
     required List<Map<String, dynamic>> items,
     required double total,
     required String paymentMethod,
+    double discountAmount = 0,
     String? storeName,
     String? storeAddress,
   }) async {
@@ -213,6 +214,10 @@ class SunmiPrinterService extends ChangeNotifier
       await SunmiPrinter.line();
 
       // Total
+      if (discountAmount > 0) {
+        await SunmiPrinter.printText(
+            'Discount: -£${discountAmount.toStringAsFixed(2)}');
+      }
       await SunmiPrinter.bold();
       final totalText =
           'TOTAL'.padRight(19) + '£${total.toStringAsFixed(2)}'.padLeft(13);

@@ -317,6 +317,63 @@ try {
     await assertSucceeds(getDoc(doc(db, 'companies', companyId, 'users', 'cashier-a')));
   });
 
+  await run('managers can record expenses while cashiers cannot view or add them', async () => {
+    await seedCompany([
+      { uid: 'manager-a', role: 'manager' },
+      { uid: 'cashier-a', role: 'cashier' },
+    ]);
+    const managerDb = testEnv.authenticatedContext('manager-a').firestore();
+    const expenseRef = doc(managerDb, 'companies', companyId, 'expenses', 'expense-1');
+    const expense = {
+      sync_id: 'expense-1',
+      company_id: companyId,
+      store_id: storeId,
+      category: 'Rent',
+      description: 'Monthly shop rent',
+      amount: 450,
+      expense_date: '2026-12-01T12:00:00',
+      payment_method: 'Bank transfer',
+      created_by: 'manager-a',
+      created_at: '2026-12-01T12:00:00',
+      sync_status: 'pending',
+      version: 1,
+    };
+    await assertSucceeds(setDoc(expenseRef, expense));
+    await assertSucceeds(getDoc(expenseRef));
+    await assertFails(setDoc(doc(managerDb, 'companies', companyId, 'expenses', 'invalid'), {
+      ...expense,
+      amount: 0,
+    }));
+
+    const cashierDb = testEnv.authenticatedContext('cashier-a').firestore();
+    await assertFails(getDoc(doc(cashierDb, 'companies', companyId, 'expenses', 'expense-1')));
+    await assertFails(setDoc(doc(cashierDb, 'companies', companyId, 'expenses', 'cashier-expense'), {
+      ...expense,
+      sync_id: 'cashier-expense',
+      created_by: 'cashier-a',
+    }));
+  });
+
+  await run('sales accept valid discounts and reject inconsistent discount totals', async () => {
+    await seedCompany([{ uid: 'manager-a', role: 'manager' }]);
+    const db = testEnv.authenticatedContext('manager-a').firestore();
+    const saleRef = doc(db, 'companies', companyId, 'sales', 'sale-discount');
+    const sale = {
+      company_id: companyId,
+      store_id: storeId,
+      subtotal_amount: 100,
+      discount_amount: 15,
+      discount_type: 'percent',
+      discount_value: 15,
+      total_amount: 85,
+    };
+    await assertSucceeds(setDoc(saleRef, sale));
+    await assertFails(setDoc(doc(db, 'companies', companyId, 'sales', 'invalid-discount'), {
+      ...sale,
+      total_amount: 100,
+    }));
+  });
+
   await run('managers can create but cannot edit or delete stock audit entries', async () => {
     await seedCompany([
       { uid: 'manager-a', role: 'manager' },

@@ -64,7 +64,7 @@ import { friendlyError } from './errors';
 import './styles.css';
 
 type Role = 'owner' | 'admin' | 'manager' | 'cashier';
-type Tab = 'overview' | 'sales' | 'stock-flow' | 'documents' | 'stores' | 'inventory' | 'team';
+type Tab = 'overview' | 'sales' | 'stock-flow' | 'expenses' | 'documents' | 'stores' | 'inventory' | 'team';
 
 type Membership = {
   companyId: string;
@@ -159,6 +159,10 @@ type SaleRow = {
   sync_id?: string;
   company_id?: string;
   store_id?: string;
+  subtotal_amount?: number;
+  discount_amount?: number;
+  discount_type?: string;
+  discount_value?: number;
   total_amount?: number;
   payment_method?: string;
   sale_date?: string;
@@ -178,6 +182,19 @@ type SaleItemRow = {
   unit_price?: number;
   total_price?: number;
   deleted_at?: string | null;
+};
+type ExpenseRow = {
+  id: string;
+  sync_id?: string;
+  company_id?: string;
+  store_id?: string;
+  category?: string;
+  description?: string;
+  amount?: number;
+  expense_date?: FirestoreDate;
+  payment_method?: string;
+  notes?: string;
+  created_by?: string;
 };
 type TeamRow = {
   id: string;
@@ -467,6 +484,7 @@ function AdminApp({ user }: { user: User }) {
   const [categories, setCategories] = useState<CategoryRow[]>([]);
   const [sales, setSales] = useState<SaleRow[]>([]);
   const [saleItems, setSaleItems] = useState<SaleItemRow[]>([]);
+  const [expenses, setExpenses] = useState<ExpenseRow[]>([]);
   const [team, setTeam] = useState<TeamRow[]>([]);
   const [documents, setDocuments] = useState<CommercialDocument[]>([]);
   const [queryText, setQueryText] = useState('');
@@ -479,12 +497,13 @@ function AdminApp({ user }: { user: User }) {
     setDataError('');
     try {
       const base = doc(db, 'companies', nextMembership.companyId);
-      const [storeDocs, productDocs, categoryDocs, saleDocs, saleItemDocs, teamDocs, documentDocs] = await Promise.all([
+      const [storeDocs, productDocs, categoryDocs, saleDocs, saleItemDocs, expenseDocs, teamDocs, documentDocs] = await Promise.all([
         getDocs(collection(base, 'stores')),
         getDocs(collection(base, 'products')),
         getDocs(collection(base, 'categories')).catch(() => null),
         getDocs(collection(base, 'sales')),
         getDocs(collection(base, 'sale_items')),
+        getDocs(collection(base, 'expenses')),
         getDocs(collection(base, 'users')),
         getDocs(collection(base, 'documents')).catch(() => null),
       ]);
@@ -500,6 +519,7 @@ function AdminApp({ user }: { user: User }) {
         return { ...data, local_id: data.id, id: item.id };
       }).filter(onlyCompany).filter((item) => !item.deleted_at));
       setSaleItems(saleItemDocs.docs.map((item) => ({ ...item.data(), id: item.id } as SaleItemRow)).filter(onlyCompany).filter((item) => !item.deleted_at));
+      setExpenses(expenseDocs.docs.map((item) => ({ ...item.data(), id: item.id } as ExpenseRow)).filter(onlyCompany));
       setTeam(teamDocs.docs.map((item) => ({ ...item.data(), id: item.id } as TeamRow)).filter((item) => item.company_id === nextMembership.companyId).sort((a, b) => roleRank[b.role || 'cashier'] - roleRank[a.role || 'cashier'] || (a.name || '').localeCompare(b.name || '')));
       setDocuments((documentDocs?.docs ?? []).map((item) => ({ ...item.data(), id: item.id } as CommercialDocument)).filter(onlyCompany).sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || '')));
     } catch (error) {
@@ -524,6 +544,7 @@ function AdminApp({ user }: { user: User }) {
     ['overview', BarChart3, 'Overview'],
     ['sales', ReceiptText, 'Sales'],
     ['stock-flow', ArrowLeftRight, 'Stock flow'],
+    ['expenses', CircleDollarSign, 'Expenses'],
     ['documents', Files, 'Invoices & quotes'],
     ['stores', Store, 'Stores'],
     ['inventory', Boxes, 'Inventory'],
@@ -562,6 +583,7 @@ function AdminApp({ user }: { user: User }) {
         {tab === 'overview' && <Overview stores={stores} products={products} lowStock={lowStock} team={team} inventoryValue={inventoryValue} />}
         {tab === 'sales' && <SalesPage stores={stores} products={products} sales={sales} saleItems={saleItems} />}
         {tab === 'stock-flow' && <StockFlowPage companyId={membership.companyId} stores={stores} products={products} />}
+        {tab === 'expenses' && <ExpensesPage companyId={membership.companyId} userId={user.uid} stores={stores} expenses={expenses} canEdit={canManageInventory(membership.role)} onChanged={() => loadWorkspace()} />}
         {tab === 'documents' && <DocumentsPage companyId={membership.companyId} companyName={membership.companyName} userId={user.uid} canManageSettings={canManageCompany(membership.role)} stores={stores} products={products} documents={documents} onChanged={() => loadWorkspace()} />}
         {tab === 'stores' && <Stores companyId={membership.companyId} stores={stores} canEdit={canManageCompany(membership.role)} onChanged={() => loadWorkspace()} />}
         {tab === 'inventory' && <Inventory companyId={membership.companyId} userId={user.uid} userEmail={user.email || ''} stores={stores} products={products} categories={categories} canEdit={canManageInventory(membership.role)} queryText={queryText} onQuery={setQueryText} onChanged={() => loadWorkspace()} />}
@@ -1452,6 +1474,15 @@ function SalesPage({ stores, products, sales, saleItems }: { stores: StoreRow[];
   }, [sales, startDate, endDate, storeId, paymentMethod]);
 
   const filteredSaleIds = useMemo(() => new Set(filteredSales.flatMap((sale) => [sale.id, sale.sync_id, sale.local_id?.toString()].filter(Boolean) as string[])), [filteredSales]);
+  const saleLookup = useMemo(() => {
+    const lookup = new Map<string, SaleRow>();
+    for (const sale of filteredSales) {
+      for (const key of [sale.id, sale.sync_id, sale.local_id?.toString()]) {
+        if (key) lookup.set(String(key), sale);
+      }
+    }
+    return lookup;
+  }, [filteredSales]);
 
   const soldItems = useMemo(() => {
     const rows = saleItems
@@ -1461,8 +1492,12 @@ function SalesPage({ stores, products, sales, saleItems }: { stores: StoreRow[];
         const quantity = Number(item.quantity ?? 0);
         const unitPrice = Number(item.unit_price ?? product?.price ?? 0);
         const cost = Number(product?.cost ?? 0);
-        const revenue = Number(item.total_price ?? unitPrice * quantity);
-        const profit = (unitPrice - cost) * quantity;
+        const sale = saleLookup.get(String(item.sale_sync_id || item.sale_id || ''));
+        const grossRevenue = Number(item.total_price ?? unitPrice * quantity);
+        const subtotal = Number(sale?.subtotal_amount ?? 0);
+        const discount = Number(sale?.discount_amount ?? 0);
+        const revenue = Math.max(0, grossRevenue - (subtotal > 0 ? discount * grossRevenue / subtotal : 0));
+        const profit = revenue - cost * quantity;
         return {
           id: item.id,
           productName: product?.name || String(item.product_id || item.product_sync_id || 'Unknown product'),
@@ -1485,18 +1520,18 @@ function SalesPage({ stores, products, sales, saleItems }: { stores: StoreRow[];
       grouped.set(row.productName, current);
     }
     return Array.from(grouped.values()).sort((a, b) => b.revenue - a.revenue);
-  }, [saleItems, filteredSaleIds, productLookup, searchText]);
+  }, [saleItems, filteredSaleIds, productLookup, saleLookup, searchText]);
 
   const paymentMethods = useMemo(() => {
     return Array.from(new Set(sales.map((sale) => (sale.payment_method || '').toLowerCase()).filter(Boolean))).sort();
   }, [sales]);
 
   const totals = useMemo(() => {
-    const revenue = soldItems.reduce((sum, item) => sum + item.revenue, 0);
+    const revenue = filteredSales.reduce((sum, sale) => sum + Number(sale.total_amount ?? 0), 0);
     const profit = soldItems.reduce((sum, item) => sum + item.profit, 0);
     const quantity = soldItems.reduce((sum, item) => sum + item.quantity, 0);
     return { revenue, profit, quantity };
-  }, [soldItems]);
+  }, [filteredSales, soldItems]);
 
   return (
     <div className="page-stack">
@@ -1569,30 +1604,184 @@ function SalesPage({ stores, products, sales, saleItems }: { stores: StoreRow[];
           </div>
           <button className="secondary" type="button" disabled={!filteredSales.length} onClick={() => downloadCsv(
             `sales-transactions_${startDate}_to_${endDate}_${filenamePart(storeId)}.csv`,
-            ['Receipt', 'Date', 'Store', 'Payment Method', 'Total'],
+            ['Receipt', 'Date', 'Store', 'Payment Method', 'Subtotal', 'Discount', 'Total'],
             filteredSales.map((sale) => [
               sale.receipt_number || sale.id,
               parseSaleDate(sale.sale_date)?.toISOString() || '',
               stores.find((store) => store.id === sale.store_id)?.name || sale.store_id || '',
               sale.payment_method || '',
+              Number(sale.subtotal_amount ?? sale.total_amount ?? 0),
+              Number(sale.discount_amount ?? 0),
               Number(sale.total_amount ?? 0),
             ]),
           )}><Download size={16} /> Export transactions CSV</button>
         </div>
         <DataTable
           empty="No transactions found for this filter."
-          columns={['Receipt', 'Date', 'Store', 'Payment', 'Total']}
+          columns={['Receipt', 'Date', 'Store', 'Payment', 'Subtotal', 'Discount', 'Total']}
           rows={filteredSales.map((sale) => [
             sale.receipt_number || sale.id,
             parseSaleDate(sale.sale_date)?.toLocaleString() || '',
             stores.find((store) => store.id === sale.store_id)?.name || sale.store_id || '',
             sale.payment_method || '',
+            money(Number(sale.subtotal_amount ?? sale.total_amount ?? 0)),
+            money(Number(sale.discount_amount ?? 0)),
             money(Number(sale.total_amount ?? 0)),
           ])}
         />
       </section>
     </div>
   );
+}
+
+function ExpensesPage({ companyId, userId, stores, expenses, canEdit, onChanged }: {
+  companyId: string;
+  userId: string;
+  stores: StoreRow[];
+  expenses: ExpenseRow[];
+  canEdit: boolean;
+  onChanged: () => void;
+}) {
+  const [month, setMonth] = useState(todayIsoDate().slice(0, 7));
+  const [storeId, setStoreId] = useState('all');
+  const [entryStoreId, setEntryStoreId] = useState('');
+  const [category, setCategory] = useState('Rent');
+  const [description, setDescription] = useState('');
+  const [amount, setAmount] = useState('');
+  const [expenseDate, setExpenseDate] = useState(todayIsoDate());
+  const [paymentMethod, setPaymentMethod] = useState('');
+  const [notes, setNotes] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const monthStart = `${month}-01`;
+  const filteredExpenses = useMemo(() => expenses
+    .filter((expense) => {
+      const date = expenseDateKey(expense.expense_date);
+      return date.startsWith(month) && (storeId === 'all' || expense.store_id === storeId);
+    })
+    .sort((a, b) => expenseDateKey(b.expense_date).localeCompare(expenseDateKey(a.expense_date))),
+  [expenses, month, storeId]);
+  const total = filteredExpenses.reduce((sum, expense) => sum + Number(expense.amount ?? 0), 0);
+
+  async function saveExpense(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const parsedAmount = Number(amount);
+    const selectedStore = entryStoreId || stores[0]?.id || '';
+    if (!selectedStore) {
+      setError('Select a store for this expense.');
+      return;
+    }
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      setError('Enter an amount greater than zero.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const expenseRef = doc(collection(db, 'companies', companyId, 'expenses'));
+      await setDoc(expenseRef, {
+        sync_id: expenseRef.id,
+        company_id: companyId,
+        store_id: selectedStore,
+        category,
+        description: description.trim(),
+        amount: parsedAmount,
+        expense_date: `${expenseDate}T12:00:00`,
+        payment_method: paymentMethod,
+        notes: notes.trim(),
+        created_at: new Date().toISOString(),
+        created_by: userId,
+        sync_status: 'synced',
+        version: 1,
+      });
+      setMonth(expenseDate.slice(0, 7));
+      setDescription('');
+      setAmount('');
+      setNotes('');
+      onChanged();
+    } catch (saveError) {
+      setError(friendlyError(saveError, 'Unable to save the expense.'));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="page-stack">
+      <section>
+        <div className="section-head">
+          <div><h2>Expenses</h2><p>Record operating costs and export a monthly CSV for bookkeeping.</p></div>
+          <button className="secondary" type="button" disabled={!filteredExpenses.length} onClick={() => downloadCsv(
+            `expenses_${month}_${filenamePart(storeId)}.csv`,
+            ['Date', 'Store', 'Category', 'Description', 'Amount', 'Payment Method', 'Notes', 'Recorded By'],
+            filteredExpenses.map((expense) => [
+              expenseDateKey(expense.expense_date),
+              stores.find((store) => store.id === expense.store_id)?.name || expense.store_id || '',
+              expense.category || '',
+              expense.description || '',
+              Number(expense.amount ?? 0),
+              expense.payment_method || '',
+              expense.notes || '',
+              expense.created_by || '',
+            ]),
+          )}><Download size={16} /> Export monthly CSV</button>
+        </div>
+        <div className="filter-grid">
+          <label>Month<input type="month" value={month} onChange={(event) => setMonth(event.target.value)} /></label>
+          <label>
+            Store
+            <select value={storeId} onChange={(event) => setStoreId(event.target.value)}>
+              <option value="all">All stores</option>
+              {stores.map((store) => <option key={store.id} value={store.id}>{store.name || store.id}</option>)}
+            </select>
+          </label>
+        </div>
+      </section>
+      <section className="metrics-grid">
+        <Metric label="Monthly expenses" value={money(total)} detail={`${filteredExpenses.length} records`} tone="warn" />
+      </section>
+      {canEdit && <section>
+        <div className="section-head"><div><h2>Record an expense</h2><p>Examples: rent, rates, utilities, transport, or supplies.</p></div></div>
+        {error && <div className="banner error"><AlertTriangle size={16} />{error}</div>}
+        <form className="filter-grid" onSubmit={saveExpense}>
+          <label>Store<select value={entryStoreId || stores[0]?.id || ''} onChange={(event) => setEntryStoreId(event.target.value)} required>
+            {stores.map((store) => <option key={store.id} value={store.id}>{store.name || store.id}</option>)}
+          </select></label>
+          <label>Category<select value={category} onChange={(event) => setCategory(event.target.value)}>
+            {['Rent', 'Rates', 'Utilities', 'Salaries', 'Transport', 'Supplies', 'Maintenance', 'Other'].map((value) => <option key={value}>{value}</option>)}
+          </select></label>
+          <label>Description<input value={description} onChange={(event) => setDescription(event.target.value)} maxLength={200} required /></label>
+          <label>Amount (USD)<input type="number" min="0.01" step="0.01" value={amount} onChange={(event) => setAmount(event.target.value)} required /></label>
+          <label>Date<input type="date" value={expenseDate} onChange={(event) => setExpenseDate(event.target.value)} required /></label>
+          <label>Payment method<input value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)} maxLength={80} placeholder="Cash, bank transfer..." /></label>
+          <label>Notes<input value={notes} onChange={(event) => setNotes(event.target.value)} maxLength={500} /></label>
+          <button className="primary" type="submit" disabled={saving}>{saving ? 'Saving...' : 'Save expense'}</button>
+        </form>
+      </section>}
+      <section>
+        <div className="section-head"><div><h2>Monthly records</h2><p>Expenses for {monthStart}{storeId === 'all' ? ' across all stores' : ''}.</p></div></div>
+        <DataTable
+          empty="No expenses recorded for this month."
+          columns={['Date', 'Store', 'Category', 'Description', 'Amount', 'Payment']}
+          rows={filteredExpenses.map((expense) => [
+            expenseDateKey(expense.expense_date),
+            stores.find((store) => store.id === expense.store_id)?.name || expense.store_id || '',
+            expense.category || '',
+            expense.description || '',
+            money(Number(expense.amount ?? 0)),
+            expense.payment_method || '',
+          ])}
+        />
+      </section>
+    </div>
+  );
+}
+
+function expenseDateKey(value?: FirestoreDate) {
+  if (!value) return '';
+  if (typeof value === 'string') return value.slice(0, 10);
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  return value.toDate().toISOString().slice(0, 10);
 }
 
 function StockFlowPage({ companyId, stores, products }: { companyId: string; stores: StoreRow[]; products: ProductRow[] }) {

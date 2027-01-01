@@ -204,6 +204,54 @@ service cloud.firestore {
         && member.role == membership.role;
     }
     function validScopedCreate(companyId) { return request.resource.data.company_id == companyId; }
+    function validNoSaleDiscount(data) {
+      return data.discount_type == 'none'
+        && data.discount_amount == 0
+        && data.discount_value == 0;
+    }
+    function validPercentSaleDiscount(data) {
+      return data.discount_type == 'percent'
+        && data.discount_value <= 100
+        && data.discount_amount * 100 >= data.subtotal_amount * data.discount_value - 1
+        && data.discount_amount * 100 <= data.subtotal_amount * data.discount_value + 1;
+    }
+    function validFixedSaleDiscount(data) {
+      return data.discount_type == 'fixed'
+        && ((data.discount_value <= data.subtotal_amount
+            && data.discount_amount >= data.discount_value - 0.01
+            && data.discount_amount <= data.discount_value + 0.01)
+          || (data.discount_value > data.subtotal_amount
+            && data.discount_amount >= data.subtotal_amount - 0.01
+            && data.discount_amount <= data.subtotal_amount + 0.01));
+    }
+    function validSaleDiscount(data) {
+      return !data.keys().hasAny([
+          'subtotal_amount',
+          'discount_amount',
+          'discount_type',
+          'discount_value'
+        ])
+        || data.keys().hasAll([
+          'subtotal_amount',
+          'discount_amount',
+          'discount_type',
+          'discount_value'
+        ])
+        && data.subtotal_amount is number
+        && data.subtotal_amount >= 0
+        && data.discount_amount is number
+        && data.discount_amount >= 0
+        && data.discount_amount <= data.subtotal_amount
+        && data.discount_value is number
+        && data.discount_value >= 0
+        && data.discount_type in ['none', 'percent', 'fixed']
+        && data.total_amount is number
+        && data.total_amount >= data.subtotal_amount - data.discount_amount - 0.01
+        && data.total_amount <= data.subtotal_amount - data.discount_amount + 0.01
+        && (validNoSaleDiscount(data)
+          || validPercentSaleDiscount(data)
+          || validFixedSaleDiscount(data));
+    }
     function canApplyStockMovement(companyId, movementData) {
       return (movementData.quantity_delta is number
           && movementData.quantity_delta < 0
@@ -451,9 +499,28 @@ service cloud.firestore {
       }
       match /sales/{saleId} {
         allow read: if isCompanyUser(companyId);
-        allow create: if canSell(companyId) && validScopedCreate(companyId);
+        allow create: if canSell(companyId)
+          && validScopedCreate(companyId)
+          && validSaleDiscount(request.resource.data);
         allow update: if companyIsActive(companyId) && isOwnerOrAdmin(companyId)
           && request.resource.data.company_id == resource.data.company_id;
+        allow delete: if companyIsActive(companyId) && isOwnerOrAdmin(companyId);
+      }
+      match /expenses/{expenseId} {
+        allow read: if canManageInventory(companyId);
+        allow create: if canManageInventory(companyId)
+          && validScopedCreate(companyId)
+          && request.resource.data.store_id is string
+          && request.resource.data.category is string
+          && request.resource.data.category.size() > 0
+          && request.resource.data.description is string
+          && request.resource.data.description.size() > 0
+          && request.resource.data.amount is number
+          && request.resource.data.amount > 0
+          && request.resource.data.expense_date is string;
+        allow update: if canManageInventory(companyId)
+          && request.resource.data.company_id == resource.data.company_id
+          && request.resource.data.store_id == resource.data.store_id;
         allow delete: if companyIsActive(companyId) && isOwnerOrAdmin(companyId);
       }
       match /sale_items/{itemId} {
